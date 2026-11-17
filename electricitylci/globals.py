@@ -20,7 +20,7 @@ __doc__ = """Define paths, variables, and functions used across several
 modules.
 
 Last updated:
-    2026-03-27
+    2026-11-17
 """
 
 
@@ -280,6 +280,9 @@ API_SLEEP = 0.4
 
 COAL_MODEL_YEARS = [2020, 2023]
 '''list : The valid coal model years for mining and transportation LCIs.'''
+
+ENERGY_FUTURE_YEARS = [2016, 2017, 2018, 2019, 2020, 2021, 2023, 2026]
+'''list : The valid years for Canadian Energy Futures CSV files.'''
 
 RENEWABLE_VINTAGES = [2016, 2020]
 '''list : The valid years for renewable inventories (i.e., 2016 and 2020).'''
