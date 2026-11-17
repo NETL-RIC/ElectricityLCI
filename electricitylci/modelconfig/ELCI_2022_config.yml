@@ -39,6 +39,10 @@ coal_model_year: 2023
 #   2020 model: https://doi.org/10.18141/2568690
 ng_model_year: 2020
 
+# The data year associated with Canadian electricity generation from
+# CER-REC Energy Futures (https://apps.rec-cer.gc.ca/ftrppndc/dflt.aspx)
+energyfutures_year: 2023
+
 # NETL developed profiles for renewable generation to capture construction
 # and O&M impacts (e.g., solar PV manufacturing and power plant operations).
 # There are two vintages for renewable inventories: 2016 and 2020. The 2016
