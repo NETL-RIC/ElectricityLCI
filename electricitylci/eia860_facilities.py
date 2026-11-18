@@ -159,6 +159,8 @@ def add_balancing_authorities_to_plants(plant_df, plant_col, year):
     -----
     This method may be better utilized if it extended to multiple years'
     worth of EIA 860 to try to capture as many facilities as possible.
+
+    Utilized in :func:`olcaschema_genupstream_processes` in upstream_dict.py.
     """
 
     # Read the EIA Form 860 for the given year
@@ -251,6 +253,15 @@ def eia860_balancing_authority(year, regional_aggregation=None):
     - SERC (FL, GA)
 
     14 plants in 2020 are labeled as 'No BA' (see AK, HI, RI, ME).
+
+    Utilized in modules:
+
+    - :func:`_make_2023_coal_transport_data` in coal_upstream.py
+    - :func:`fill_nans` in combinator.py
+    - :func:`_read_eia_gen` in eia_io_trading.py
+    - :func:`eia_facility_fuel_region` in generation.py
+    - :func:`generate_hydro_emissions` in hydro_upstream.py
+    - :func:`agg_by_gen` and :func:`agg_by_count` in residual_grid_mix.py
     """
 
     expected_860_folder = os.path.join(
@@ -336,6 +347,10 @@ def eia860_boiler_info_design(year):
     Returns
     -------
     pandas.DataFrame
+
+    Notes
+    -----
+    Utilized in :func:`generate_plant_emissions` in ampd_plant_emissions.py.
     """
     expected_860_folder = os.path.join(
         paths.local_path, "eia860_{}".format(year))
@@ -492,6 +507,10 @@ def eia860_EnviroAssoc_nox(year):
         - 'boiler_id' (str)
         - 'nox_control_id' (str)
         - 'steam_plant_type' (float), optional (not in 2013)
+
+    Notes
+    -----
+    Utilized in :func:`generate_plant_emissions` in ampd_plant_emissions.py.
     """
     expected_860_folder = os.path.join(
         paths.local_path, "eia860_{}".format(year))
@@ -614,8 +633,6 @@ def eia860_generator_info(year):
     """Return a data frame containing the information from EIA 860, Schedule 3,
     Generator Data. This includes the type of coal boilers used in the facility (e.g., uses pulverized coal, is supercritical, etc.).
 
-    This data is used in ampd_plant_emissions.py to calculate emission factors.
-
     Parameters
     ----------
     year : int
@@ -624,6 +641,10 @@ def eia860_generator_info(year):
     Returns
     -------
     pandas.DataFrame
+
+    Notes
+    -----
+    Utilized in :func:`get_coal_ngcc_const` in power_plant_construction.py.
     """
     expected_860_folder = os.path.join(
         paths.local_path, "eia860_{}".format(year))
