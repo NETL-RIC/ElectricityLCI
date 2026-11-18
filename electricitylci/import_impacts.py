@@ -366,7 +366,7 @@ def read_canadian_mix(file_path, pre_process=False):
             # 2021
             q_val = 'Current Policy'
         elif 'Current Measures' in df['Scenario'].values:
-            # 2023
+            # 2023 and 2026
             q_val = 'Current Measures'
         elif 'Reference' in df['Scenario'].values:
             # 2019, 2020
