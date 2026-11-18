@@ -1,0 +1,1209 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# config.py
+#
+##############################################################################
+# DOCUMENTATION
+##############################################################################
+__doc__ = """
+
+Changelog
+---------
+2026-11-18:
+- Upgrade xlrd Excel engine to python-calamine.
+- Implement parquet file staging for EIA860
+- Create method to wipe out staged parquets.
+- TODO: move on to next data API (e.g., CEMS)
+
+2026-11-17:
+- Created DataManager class with three pillars:
+    1. Flexible-Year Data Readers (raw from data store)
+    2. API Downloader Methods (from internet to data store)
+    3. Pre-Processing & Harmonization (from raw to parquet)
+- Handles for CER-REC, EIA930 (ba_codes), and Energy Futures (Canadian elect.)
+
+Methods managed
+---------------
+- eia860_balancing_authority
+-
+
+Methods tagged for execution class
+----------------------------------
+- eia860_facilities.add_balancing_authorities_to_plants
+
+"""
+
+
+##############################################################################
+# REQUIRED MODULES
+##############################################################################
+from importlib.resources import files, as_file
+import logging
+from pathlib import Path
+from typing import Optional, Union
+
+from appdirs import user_data_dir
+import pandas as pd
+import requests
+from pyarrow import ArrowTypeError
+
+from electricitylci.config import Config
+from electricitylci.globals import EIA860_BASE_URL
+from electricitylci.utils import download
+from electricitylci.utils import download_unzip
+
+
+##############################################################################
+# CLASS DEFINITIONS
+##############################################################################
+class DataManager:
+    """Upstream and local data management class supporting multi-year vintage
+    lookups, API downloading, and eLCI data pre-processing harmonization.
+
+    Examples
+    --------
+    >>> config = Config.from_yaml("ELCI_2023")
+    >>> data = DataManager(config)
+    """
+    # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
+    # Class Variables
+    # ////////////////////////////////////////////////////////////////////////
+    SUPPORTED_EIA860_DATASETS: tuple[str, ...] = (
+        "plant",                        # Used
+        "generator_operable",           # Used
+        "generator_proposed",
+        "generator_retired",
+        "enviro_assoc_boiler_gen",
+        "enviro_assoc_cooling",
+        "enviro_assoc_stack",
+        "enviro_assoc_particulate",
+        "enviro_assoc_so2",             # Used
+        "enviro_assoc_nox",             # Used
+        "enviro_assoc_mercury",
+        "enviro_equip_boiler_design",   # Used
+        "enviro_equip_standards",
+        "enviro_equip_cooling",
+        "enviro_equip_particulate",
+        "enviro_equip_fgd",
+        "enviro_equip_stack",
+    )
+    '''tuple : all valid dataset keys supported by load_eia860_sheet'''
+
+    # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
+    # Class Initialization
+    # ////////////////////////////////////////////////////////////////////////
+    def __init__(self, config_input: Union[str, Config]):
+        if isinstance(config_input, Config):
+            self.config = config_input
+        elif isinstance(config_input, str):
+            self.config = Config.from_yaml(config_input)
+        else:
+            raise TypeError(
+                "DataManager requires a valid model name string or Config "
+                "instance."
+            )
+
+        self.logger = logging.getLogger(__name__)
+        self.data_root = Path(user_data_dir("electricitylci"))
+        self.parent_data_root = self.data_root.parent
+
+        # Prepare a staging folder for pre-processed parquet files.
+        self.staged_dir = self.data_root / "staged"
+        self.staged_dir.mkdir(parents=True, exist_ok=True)
+
+        # Static API URLs
+        self.cer_rec_url: str = (
+            "https://www.cer-rec.gc.ca/en"
+            "/data-analysis/energy-commodities/electricity/statistics"
+            "/electricity-trade-summary"
+            "/electricity-trade-summary-resume-echanges-commerciaux"
+            "-electricite.xlsx"
+        )
+        self.eia930_url: str = (
+            "https://www.eia.gov/electricity/930-content"
+            "/EIA930_Reference_Tables.xlsx"
+        )
+
+    # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
+    # Class Properties
+    # ////////////////////////////////////////////////////////////////////////
+    @property
+    def eia860_dataset_keys(self) -> list[str]:
+        """Returns a sorted list of all valid EIA-860 dataset keys."""
+        return sorted(list(self.SUPPORTED_EIA860_DATASETS))
+
+    @property
+    def energyfutures_url(self) -> str:
+        """Dynamically resolves the Energy Futures data API URL based on the active config year."""
+        return (
+            "https://www.cer-rec.gc.ca/open/energy/energyfutures"
+            f"{self.config.energyfutures_year}/"
+            f"electricity-generation-{self.config.energyfutures_year}.csv"
+        )
+
+    # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
+    # Class Static Methods
+    # ////////////////////////////////////////////////////////////////////////
+    @staticmethod
+    def _remove_table_note(df: pd.DataFrame) -> pd.DataFrame:
+        """Remove trailing 'NOTE:' footer rows present in EIA-860 worksheets."""
+        if df.empty:
+            return df
+
+        last_row_first_col = str(df.iloc[-1, 0])
+        if last_row_first_col.strip().upper().startswith("NOTE:"):
+            logging.info("Removing table footer from EIA-860 worksheet")
+            return df.iloc[:-1].copy()
+        return df
+
+    @staticmethod
+    def _clean_eia860_columns(df: pd.DataFrame, year: Optional[int] = None) -> pd.DataFrame:
+        """Normalize EIA-860 column names to snake_case and harmonize legacy vintage headers."""
+        # 1. Strip line breaks and align core keys with EIA-923 before
+        #    snake_casing.
+        df.columns = (
+            df.columns.str.replace("\n", " ", regex=False)
+            .str.replace("Plant Code", "Plant Id", regex=False)
+            .str.replace("Plant State", "State", regex=False)
+        )
+
+        # 2. Convert to clean snake_case
+        df.columns = (
+            df.columns.str.lower()
+            .str.replace(r"[^0-9a-zA-Z\-]+", " ", regex=True)
+            .str.replace("-", "", regex=False)
+            .str.strip()
+            .str.replace(" ", "_", regex=False)
+        )
+
+        # 3. Harmonize 2011–2012 firing type and plant ID column names
+        if year is not None:
+            column_mapping: dict[str, str] = {}
+            # HOTFIX: 2011 'zip5' column.
+            if 'zip5' in df.columns:
+                column_mapping['zip5'] = 'zip'
+
+            if year == 2011:
+                column_mapping = {
+                    "fire_primary_fuel1": "firing_type_1",
+                    "fire_primary_fuel2": "firing_type_2",
+                    "fire_primary_fuel3": "firing_type_3",
+                    "plant_code": "plant_id",
+                }
+            elif year == 2012:
+                column_mapping = {
+                    "fire_primary_fuel_1": "firing_type_1",
+                    "fire_primary_fuel_2": "firing_type_2",
+                    "fire_primary_fuel_3": "firing_type_3",
+                }
+            if column_mapping:
+                df = df.rename(columns=column_mapping)
+
+        # 4. Enforce PyArrow string dtype on plant_id and mixed alphanumeric
+        #    columns (note that this is an incomplete list of string fixes;
+        #    moved to :func:`_safe_convert_to_pyarrow` to handle the rest).
+        string_id_cols = (
+            "generator_id",
+            "boiler_id",
+            "boiler_status",
+            "city",
+            "cooling_id",
+            "ferc_cogeneration_docket_number",
+            "mercury_control_id",
+            "new_source_review_permit",
+            "nox_control_id",
+            "plant_id",
+            "particulate_collector_id",
+            "ferc_exempt_wholesale_generator_docket_number",
+            "ferc_small_power_producer_docket_number",
+            "so2_control_id",
+            "stack_flue_id",
+            "street_address",
+            "zip",
+        )
+        for col in string_id_cols:
+            if col in df.columns:
+                df[col] = df[col].astype("string[pyarrow]")
+
+        return df
+
+    @staticmethod
+    def _safe_convert_to_pyarrow(df: pd.DataFrame, max_retries: int = 10) -> pd.DataFrame:
+        """
+        Iteratively convert a DataFrame to pyarrow backend dtypes, catching
+        mixed-type object column failures one by one and forcing them to string
+        until the entire DataFrame converts cleanly.
+        """
+        for _ in range(max_retries):
+            try:
+                df.convert_dtypes(dtype_backend="pyarrow")
+            except ArrowTypeError as e:
+                err_msg = str(e)
+                patched = False
+
+                # Scan object columns to find which one triggered the error
+                for col in df.select_dtypes(include=["object"]).columns:
+                    if col in err_msg or f"column {col}" in err_msg:
+                        df[col] = df[col].astype(str).replace({"nan": None, "None": None, "<NA>": None})
+                        df[col] = df[col].astype("string[pyarrow]")
+                        patched = True
+                        break # Break inner loop to retry conversion with this fix applied
+
+                # Fallback if error message didn't cleanly name the column
+                if not patched:
+                    for col in df.select_dtypes(include=["object"]).columns:
+                        df[col] = df[col].astype(str).replace({"nan": None, "None": None, "<NA>": None})
+                        df[col] = df[col].astype("string[pyarrow]")
+                    break
+
+        # Final blanket sweep: catch any straggler object columns that didn't
+        # throw an error during conversion but would still crash .to_parquet()
+        for col in df.select_dtypes(include=["object"]).columns:
+            df[col] = df[col].astype(str).replace({"nan": None, "None": None, "<NA>": None})
+            df[col] = df[col].astype("string[pyarrow]")
+
+        return df.convert_dtypes(dtype_backend="pyarrow")
+
+    def clear_staged_cache(self, dataset: Optional[str] = None) -> int:
+        """
+        Clear staged Parquet files from the local cache directory.
+
+        Parameters
+        ----------
+        dataset : str, optional
+            If provided (e.g., 'eia860', 'eia923', 'cer'),
+            only clears parquet files for that specific dataset.
+            If None, clears all staged parquet files.
+
+        Returns
+        -------
+        int
+            The number of parquet files deleted.
+
+        Examples
+        -------
+        >>> data.clear_staged_cache()                   # wipe out everything
+        >>> data.clear_staged_cache(dataset="eia860")   # only EIA860 files
+        """
+        staging_path = Path(self.staged_dir)
+        if not staging_path.exists():
+            self.logging.info(
+                f"Staging directory does not exist: {staging_path}"
+            )
+            return 0
+
+        # Determine search pattern based on dataset scope
+        pattern = f"{dataset}_*.parquet" if dataset else "*.parquet"
+
+        deleted_count = 0
+        for parquet_file in staging_path.glob(pattern):
+            try:
+                parquet_file.unlink()
+                deleted_count += 1
+            except Exception as e:
+                self.logger.error(
+                    f"Failed to delete {parquet_file.name}: {e}"
+                )
+
+        scope_msg = f"for dataset '{dataset}'" if dataset else "across all datasets"
+        self.logger.info(
+            f"Successfully cleared {deleted_count} staged Parquet file(s) {scope_msg} in {staging_path}."
+        )
+
+        return deleted_count
+
+    # ==========================================
+    # PILLAR 1: Flexible-Year Data Readers
+    # ==========================================
+    def get_cer_dir(self) -> Path:
+        return self.data_root / "cer_rec"
+
+    def get_eia7a_dir(self, year: Optional[int] = None) -> Path:
+        """Resolve the EIA-7A data store directory for any specified year (defaults to EIA generation year)."""
+        # EIA-7A, "Annual Survey of Coal Production and Preparation"
+        target_year = year if year is not None else self.config.eia_gen_year
+        return self.data_root / f"f7a_{target_year}"
+
+    def get_eia860_dir(self, year: Optional[int] = None) -> Path:
+        """Resolve the EIA-860 data store directory for any specified year (defaults to EIA generation year)."""
+        target_year = year if year is not None else self.config.eia_gen_year
+        return self.data_root / f"eia860_{target_year}"
+
+    def get_eia923_dir(self, year: Optional[int] = None) -> Path:
+        """Resolve the EIA-923 data store directory for any specified year (defaults to EIA generation year)."""
+        target_year = year if year is not None else self.config.eia_gen_year
+        return self.data_root / f"f923_{target_year}"
+
+    def get_eia930_dir(self) -> Path:
+        """Resolve the EIA-930 data store directory."""
+        return self.data_root / "eia930"
+
+    def get_eia_bulk_data_dir(self) -> Path:
+        """Resolve the EIA's U.S. Electric System Operating Data bulk data store directory."""
+        return self.data_root / "bulk_data"
+
+    def get_eia_td_dir(self, year: Optional[int] = None) -> Path:
+        """Resolve the EIA's state electricity profile data store directory for any specified year (defaults to EIA generation year)."""
+        target_year = year if year is not None else self.config.eia_gen_year
+        return self.data_root / f"t_and_d_{target_year}"
+
+    def get_energyfutures_dir(self) -> Path:
+        """Resolve the CER-REC Energy Futures data store directory."""
+        return self.data_root / "energyfutures"
+
+    def get_epa_cems_dir(self, year: Optional[int] = None) -> Path:
+        """Resolve the EPA's CEMS data store directory for any specified year (defaults to EIA generation year)."""
+        target_year = year if year is not None else self.config.eia_gen_year
+        return self.data_root / f"epacems{target_year}"
+
+    def get_fedcommons_dir(self) -> Path:
+        """Resolve the Federal LCA Commons data store directory."""
+        return self.data_root / "fedcommons"
+
+    def get_frs_bridges_dir(self) -> Path:
+        """Resolve the Federal Registry Service bridge file data store directory."""
+        return self.data_root / "FRS_bridges"
+
+    def get_netl_dir(self) -> Path:
+        """Resolve the NETL data store directory."""
+        return self.data_root / "netl"
+
+    def get_nrl_dir(self) -> Path:
+        """Resolve the NLR data store directory."""
+        return self.data_root / "nlr"
+
+    def get_output_dir(self) -> Path:
+        """Resolve the output directory (where LCI JSON-LD files go)."""
+        return self.data_root / "output"
+
+    def get_packaged_data_path(relative_filename: str) -> Path:
+        """Safely resolve a path to a bundled data file within the electricitylci package."""
+        # Point to the root package and navigate into your data directory
+        package_data_ref = files("electricitylci").joinpath(
+            "data", relative_filename
+        )
+
+        # as_file() ensures a concrete filesystem Path is available
+        # (even inside zip/wheels)
+        with as_file(package_data_ref) as resolved_path:
+            return resolved_path
+
+    def load_cer_rec(self) -> pd.DataFrame:
+        """Load the Annual Electricity Export Flows to the U.S. published by
+        Canada Energy Regulator.
+
+        Returns
+        -------
+        pandas.DataFrame
+            A data frame with six columns:
+
+            - 'Date' (int): year
+            - 'Volume (MW.h)' (float): exchange amount
+            - 'Province (Eng. / Ang.)' (str): Canadian province (English)
+            - 'Destination (Eng. / Ang.)' (str): US destination (English)
+            - 'Province (Fra.)' (str): Canadian province (French)
+            - 'Destination (Fra.)' (str): US destination (French)
+
+        Notes
+        -----
+        Source: https://www.cer-rec.gc.ca/en/data-analysis/energy-commodities/electricity/statistics/electricity-trade-summary/index.html
+        """
+        cer_rec_path = Path(self.cer_rec_url)
+        file_name = cer_rec_path.name
+        out_dir = self.get_cer_dir()
+        file_path = out_dir / file_name
+
+        if not file_path.exists():
+            self.download_cer_rec_data()
+
+        if file_path.exists():
+            df = pd.read_excel(
+                file_path, sheet_name='Fig. 2', dtype_backend="pyarrow"
+            )
+            return df
+        else:
+            raise OSError("Failed to access file, %s" % file_path)
+
+    def load_eia860_sheet(
+        self,
+        dataset_key: str,
+        year: Optional[int] = None,
+        header: Optional[int] = None,
+        columns: Optional[list[str]] = None,
+        force_reprocess: bool = False,
+    ) -> pd.DataFrame:
+        """Read an EIA-860 worksheet, apply legacy column/note sanitization,
+        and stage as a Zstd Parquet file.
+
+        Examples
+        --------
+        >>> # Reproduce `eia860_balancing_authority` method
+        >>> ba_cols = [
+        ...     'plant_id',
+        ...     'state',
+        ...     'nerc_region',
+        ...     'balancing_authority_code',
+        ...     'balancing_authority_name'
+        ... ]
+        >>> df = data.load_eia860_sheet('plant', 2023, columns=ba_cols)
+        """
+        if dataset_key not in self.SUPPORTED_EIA860_DATASETS:
+            raise KeyError(
+                f"Unknown EIA-860 dataset '{dataset_key}'. "
+                f"Valid keys: {self.eia860_dataset_keys}"
+            )
+
+        target_year = year if year is not None else self.config.eia_gen_year
+        parquet_path = self.staged_dir / f"eia860_{target_year}_{dataset_key}.parquet"
+
+        if not force_reprocess and parquet_path.is_file():
+            return pd.read_parquet(
+                parquet_path,
+                columns=columns,
+                dtype_backend="pyarrow",
+            )
+
+        try:
+            xlsx_path = self.get_eia860_workbook_path(dataset_key, target_year)
+        except FileNotFoundError:
+            self.logger.info(f"Downloading EIA860 data for year {target_year}")
+            self.download_eia860_data(target_year)
+            xlsx_path = self.get_eia860_workbook_path(dataset_key, target_year)
+
+        sheet_name = self.get_eia860_sheet_name(dataset_key, target_year)
+
+        # Default header offset.
+        if header is None:
+            if target_year == 2010:
+                header = 0  # Row 1 is header
+            else:
+                header = 1
+
+        # NOTE: calamine is the preferred engine for both .xls and .xlsx
+        # NOTE: omit converting "Utility ID" to string; it reads as object
+        #       and pyarrow will automatically convert it to int.
+        df = pd.read_excel(
+            xlsx_path,
+            sheet_name=sheet_name,
+            header=header,
+            na_values=[".", " "],
+            dtype={
+                "Plant Code": str, "Plant Id": str,     # avoid weird codes: 1G
+            }
+        )
+
+        # Post-pone applying pyarrow backend due to table notes.
+        df = self._remove_table_note(df)
+        df = self._clean_eia860_columns(df, year=target_year)
+        df = self._safe_convert_to_pyarrow(df)
+
+        df.to_parquet(parquet_path, engine="pyarrow", compression="zstd", index=False)
+
+        return df[columns] if columns is not None else df
+
+    def get_eia860_sheet_name(self, dataset_key: str, year: int) -> str:
+        """Resolves vintage-specific worksheet names (e.g., 'boiler' in 2011 vs 'Boiler Info & Design Parameters' in 2013+)."""
+
+        if dataset_key == 'plant':
+            return 0   # always the first sheet in the workbook
+
+        # Generator workbooks shift across eras:
+        if dataset_key.startswith("generator"):
+            if year == 2010:
+                if "operable" in dataset_key: return "Exist"
+                if "proposed" in dataset_key: return "Prop"
+                if "retired" in dataset_key: return "Ret_IP"
+            elif year == 2011:
+                if "operable" in dataset_key: return "operable"
+                if "proposed" in dataset_key: return "proposed"
+                if "retired" in dataset_key: return "retired & canceled"
+            else:
+                if "operable" in dataset_key: return "Operable"
+                if "proposed" in dataset_key: return "Proposed"
+                if "retired" in dataset_key: return "Retired and Canceled"
+
+        # Environmental Association (6_1) tabs
+        if dataset_key.startswith("enviro_assoc"):
+            # Pollutant control sheets (Particulate, SO2, NOx, Mercury) did not exist prior to 2013
+            pollutant_sheets = {
+                "enviro_assoc_particulate",
+                "enviro_assoc_so2",
+                "enviro_assoc_nox",
+                "enviro_assoc_mercury",
+            }
+            if dataset_key in pollutant_sheets and year < 2013:
+                raise ValueError(
+                    f"EIA-860 pollutant control worksheet '{dataset_key}' was not "
+                    f"introduced until 2013 and is not available for vintage {year}."
+                )
+
+            # Map historical tab variations for boiler generator, cooling,
+            # and stack flue.
+            if year == 2010:
+                mapping = {
+                    "enviro_assoc_boiler_gen": "Boiler_Gen",
+                    "enviro_assoc_cooling": "Boiler_Cool",
+                    "enviro_assoc_stack": "Boiler_StackFlue",
+                }
+            elif year == 2011:
+                mapping = {
+                    "enviro_assoc_boiler_gen": "boiler_gen",
+                    "enviro_assoc_cooling": "boiler_cool",
+                    "enviro_assoc_stack": "boiler_stackflue",
+                }
+            elif year == 2012:
+                mapping = {
+                    "enviro_assoc_boiler_gen": "Boiler Generator",
+                    "enviro_assoc_cooling": "Boiler Cooler",
+                    "enviro_assoc_stack": "Boiler Stack Flue",
+                }
+            else:
+                mapping = {
+                    "enviro_assoc_boiler_gen": "Boiler Generator",
+                    "enviro_assoc_cooling": "Boiler Cooling",
+                    "enviro_assoc_stack": "Boiler Stack Flue",
+                    "enviro_assoc_particulate": "Boiler Particulate",
+                    "enviro_assoc_so2": "Boiler SO2",
+                    "enviro_assoc_nox": "Boiler NOx",
+                    "enviro_assoc_mercury": "Boiler Mercury",
+                }
+            if dataset_key not in mapping:
+                raise KeyError(f"Unknown EnviroAssoc dataset key: {dataset_key}")
+            return mapping[dataset_key]
+
+        if dataset_key == "enviro_equip_boiler_design":
+            if year == 2011:
+                return "boiler"
+            elif year == 2010 or year == 2012:
+                return "Boiler"
+            else:
+                return "Boiler Info & Design Parameters"
+
+        sheet_mapping = {
+            "plant": "Plant",
+            "generator_operable": "Operable",
+            "generator_proposed": "Proposed",
+            "generator_retired": "Retired and Canceled",
+            # EnviroAssoc (6_1)
+            "enviro_assoc_boiler_gen": "Boiler Generator",
+            "enviro_assoc_cooling": "Boiler Cooling",
+            "enviro_assoc_stack": "Boiler Stack Flue",
+            "enviro_assoc_particulate": "Boiler Particulate",
+            "enviro_assoc_so2": "Boiler SO2",
+            "enviro_assoc_nox": "Boiler NOx",
+            "enviro_assoc_mercury": "Boiler Mercury",
+            # EnviroEquip (6_2)
+            "enviro_equip_standards": "Emission Standards & Strategies",
+            "enviro_equip_cooling": "Cooling",
+            "enviro_equip_particulate": "Flue Gas Particulate",
+            "enviro_equip_fgd": "Flue Gas Desulfurization",
+            "enviro_equip_stack": "Stack Flue",
+        }
+        return sheet_mapping.get(dataset_key, 0)
+
+    def get_eia860_workbook_path(self, dataset_key: str, year: int) -> Path:
+        """Dynamically resolve the correct EIA-860 workbook path, gracefully
+        handling the lack of numeric prefixes (e.g., '2___', '3_1_') in
+        pre-2013 archives (2012 and earlier).
+        """
+        eia_dir = self.get_eia860_dir(year)
+
+        # Build patterns based on vintage era
+        if year <= 2012:
+            if dataset_key == "plant":
+                patterns = [f"*Plant*Y{year}.xls*", f"*Plant*_{year}.xls*", f"*Plant*.xlsx"]
+            elif dataset_key.startswith("generator"):
+                patterns = [f"*Generator*Y{year}.xls*", f"*Generator*_{year}.xlsx", f"*Generator*.xls*"]
+            elif dataset_key.startswith("enviro_assoc"):
+                patterns = [f"*EnviroAssoc*Y{year}.xls*", f"*EnviroAssoc*_{year}.xls*", f"*EnviroAssoc*.xls*"]
+            elif dataset_key.startswith("enviro_equip"):
+                patterns = [f"*EnviroEquip*Y{year}.xls*", f"*EnviroEquip*_{year}.xls*", f"*EnviroEquip*.xls*"]
+            else:
+                patterns = [f"*{dataset_key}*Y{year}.xls*"]
+        else:
+            if dataset_key == "plant":
+                pattern = "2___Plant"
+            elif dataset_key.startswith("generator"):
+                pattern = "3_1_Generator"
+            elif dataset_key.startswith("enviro_assoc"):
+                pattern = "6_1_EnviroAssoc"
+            elif dataset_key.startswith("enviro_equip"):
+                pattern = "6_2_EnviroEquip"
+            else:
+                pattern = dataset_key
+            patterns = [f"*{pattern}*Y{year}.xlsx"]
+
+        # Search for matching files on disk
+        matches = []
+        for pat in patterns:
+            found = list(eia_dir.glob(pat))
+            valid_found = [p for p in found if not p.name.startswith("~$")]
+            matches.extend(valid_found)
+            if matches:
+                break
+
+        # Broad fallback if exact patterns miss
+        if not matches:
+            fallback_found = list(eia_dir.glob(f"*{year}*.xls*"))
+            matches = [p for p in fallback_found if not p.name.startswith("~$")]
+
+        if not matches:
+            raise FileNotFoundError(
+                f"Could not find EIA-860 workbook for dataset '{dataset_key}' "
+                f"vintage {year} in {eia_dir}"
+            )
+
+        return matches[0]
+
+    def load_eia930_data(self):
+        """Read the EIA 930 Reference Table workbook."""
+        data_store = self.get_eia930_dir()
+        data_path = Path(self.eia930_url)
+        data_file = data_path.name
+        file_path = data_store / data_file
+
+        if not file_path.is_file():
+            data_store.mkdir(parents=True, exist_ok=True)
+            download(self.eia930_url, file_path)
+
+        if file_path.is_file():
+            df = pd.read_excel(file_path, dtype_backend="pyarrow")
+            return df
+        else:
+            raise OSError("Failed to access file, %s" % file_path)
+
+    def load_energyfutures_data(self):
+        """Read the Canadian electricity mix data.
+
+        Notes
+        -----
+        This method is based on :func:`get_canadian_mix` in import_impacts.py.
+
+        In version 4 (November 2026), it was decided to no longer support the
+        old "International_Electricity_Mix.csv" that was used in the 2016
+        Electricity Baseline in favor of a single consistent Canadian
+        electricity generation dataset.
+        """
+        # Use the Canadian Energy Futures URL
+        data_path = Path(self.energyfutures_url)
+        out_dir = self.get_energyfutures_dir()
+        file_path = out_dir / data_path.name
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if not file_path.is_file():
+            out_dir.mkdir(parents=True, exist_ok=True)
+            download(self.energyfutures_url, file_path)
+
+        if file_path.is_file():
+            df = pd.read_csv(
+                file_path, dtype_backend="pyarrow", low_memory=False
+            )
+            return df
+        else:
+            raise OSError("Failed to access file, %s" % file_path)
+
+    def load_stewi_facility_parquet(self, inventory_name: str = "eGRID") -> pd.DataFrame:
+        """Loads StEWI facility parquet files from the shared parent stewi directory."""
+        stewi_dir = self.parent_data_root / "stewi" / "facility"
+        pattern = f"{inventory_name}_{self.config.egrid_year}_*.parquet"
+
+        matches = list(stewi_dir.glob(pattern))
+        if not matches:
+            raise FileNotFoundError(f"No StEWI facility parquet found matching pattern: {pattern}")
+
+        # Load with pyarrow backend for memory efficiency during joins
+        return pd.read_parquet(matches[0], dtype_backend="pyarrow")
+
+    # ==========================================
+    # PILLAR 2: API Downloader Methods
+    # ==========================================
+    def download_cer_rec_data(self):
+        """Download the Electricity Trade Summary Figure Data workbook.
+
+        Notes
+        -----
+        Source: https://www.cer-rec.gc.ca/en/data-analysis/energy-commodities/electricity/statistics/electricity-trade-summary/index.html
+        """
+        cer_rec_path = Path(self.cer_rec_url)
+        file_name = cer_rec_path.name
+        out_dir = self.get_cer_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        file_path = out_dir / file_name
+        return download(self.cer_rec_url, file_path)
+
+    def download_eia_bulk_data(self, dataset: str, year: int) -> Path:
+        """Downloads bulk EIA datasets (e.g., demand, netgen, ids) and saves to local store."""
+        bulk_dir = self.data_root / "bulk_data"
+        bulk_dir.mkdir(parents=True, exist_ok=True)
+
+        target_path = bulk_dir / f"eia_bulk_{dataset}_{year}.json"
+        if target_path.is_file():
+            return target_path  # Skip if already cached locally
+
+        # Example API retrieval pattern using EIA API key from config
+        api_key = self.config.eia_api_key
+        url = f"https://api.eia.gov/v2/electricity/.../data?api_key={api_key}&year={year}"
+
+        response = requests.get(url, timeout=60)
+        response.raise_for_status()
+
+        target_path.write_bytes(response.content)
+        return target_path
+
+    def download_eia860_data(self, year):
+        """
+        Download and unzip one year of EIA 860 annual data to a subfolder
+        of the data directory.
+
+        Parameters
+        ----------
+        year : int or str
+            The year of data to download and save
+        save_path : path or str
+            A folder where the zip file contents should be extracted
+        """
+        current_url = EIA860_BASE_URL + "xls/eia860{}.zip".format(year)
+        archive_url = EIA860_BASE_URL + "archive/xls/eia860{}.zip".format(year)
+
+        save_path = self.get_eia860_dir(year)
+        save_path.mkdir(parents=True, exist_ok=True)
+
+        # try to download using the most current year url format first.
+        try:
+            download_unzip(current_url, save_path)
+        except ValueError:
+            self.logger.info("Attempting archive URL for EIA860 workbook")
+            download_unzip(archive_url, save_path)
+
+    # ==========================================
+    # PILLAR 3: Pre-Processing & Harmonization
+    # ==========================================
+    def preprocess_cer_rec(self, force_reprocess: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Process the Annual Electricity Export Flows to the U.S. published by
+        Canada Energy Regulator, utilizing staged Parquet files for high
+        performance.
+
+        Parameters
+        ----------
+        force_reprocess : bool, optional
+            If true, bypasses existing staged parquet files and re-runs the raw
+            processing.
+
+        Returns
+        -------
+        tuple
+            -   pandas.DataFrame: net annual exports by Canadian balancing
+                authority (MWh)
+            -   pandas.DataFrame: net annual exports by Canadian balancing
+                authority to US balancing authority (MWh)
+
+        Notes
+        -----
+        Canadian province and US region to balancing authority mapping provided
+        by NETL. Method based on :func:`_get_ca_imports` from eia_io_trading.py.
+        """
+        # PREPROCESS
+        # Take advantage of pre-processed parquets
+        ba_parquet_path = self.staged_dir / "cer_net_exports_by_ba.parquet"
+        ca_parquet_path = self.staged_dir / "cer_net_exports_ca_total.parquet"
+
+        if not force_reprocess and ba_parquet_path.is_file() and ca_parquet_path.is_file():
+            self.logger.info(
+                "Loading staged CER electricity trade data from Parquet..."
+            )
+            agg_df = pd.read_parquet(ba_parquet_path, dtype_backend="pyarrow")
+            agg_ca = pd.read_parquet(ca_parquet_path, dtype_backend="pyarrow")
+            return agg_df, agg_ca
+
+        # MAIN PROCESS
+        # Map taken from 'CA_ExportSalesSummaryReport.xlsx' developed by NETL.
+        CA_BA_MAP = {
+            "Alberta":  "AESO",
+            "British Columbia": "BCHA",
+            "Québec": "HQT",
+            "Manitoba": "MHEB",
+            "New Brunswick": "NBSO",
+            "Nova Scotia": "NSPI",
+            "Ontario": "IESO",
+            "Saskatchewan": "SPC",
+            "Newfoundland and Labrador": "NEWL",
+        }
+        US_BA_MAP = {
+            "Alaska": "BPAT",
+            "Arizona": "BPAT",
+            "California": "BPAT",
+            "Colorado": "BPAT",
+            "Idaho": "BPAT",
+            "Indiana": "MISO",
+            "Kansas": "MISO",
+            "Maine": "ISNE",
+            "Massachusetts": "ISNE",
+            "Michigan": "MISO",
+            "Minn / N. Dakota": "MISO",
+            "Minnesota": "MISO",
+            "Mississippi": "MISO",
+            "Montana": "BPAT",
+            "Nebraska": "MISO",
+            "Nevada": "BPAT",
+            "New England-ISO": "ISNE",
+            "New Jersey": "PJM",
+            "New Mexico": "BPAT",
+            "New York": "NYIS",
+            "North Dakota": "MISO",
+            "Ohio": "PJM",
+            "Oregon": "BPAT",
+            "Pennsylvania": "PJM",
+            "Pennsylvania Jersey Maryland Power Pool": "PJM",
+            "Texas": "MISO",
+            "Utah": "BPAT",
+            "Vermont": "ISNE",
+            "Washington": "BPAT",
+            "Wyoming": "BPAT",
+            "New Hampshire": "ISNE",
+            "Florida": "FPL",
+            # HOTFIX: missing state maps [2024-03-14; TWD]
+            # https://github.com/NETL-RIC/ElectricityLCI/issues/236
+            'Illinois': 'MISO',
+            'Missouri': 'AECI',
+            'South Dakota': 'SWPP',
+            'Oklahoma': 'SWPP',
+            'Maryland': 'PJM',
+            'Arkansas': 'MISO',
+        }
+        # Read into data frame, which includes six columns:
+        # - 'Date' (int): year
+        # - 'Volume (MW.h)' (float): exchange amount
+        # - 'Province (Eng. / Ang.)' (str): Canadian province
+        # - 'Destination (Eng. / Ang.)' (str): US destination
+        # - 'Province (Fra.)' (str): Canadian province
+        # - 'Destination (Fra.)' (str): US destination
+        df = self.load_cer_rec()
+        df = df.rename(columns={
+            'Volume (MW.h)': 'Volume',
+            'Province (Eng. / Ang.)': 'Province',
+            'Destination (Eng. / Ang.)': 'Destination',
+        })
+
+        # Map balancing authority codes to regions.
+        # NOTE: In the Excel workbook from March 2024, there were two
+        #       US provinces: Michigan and New York.
+        df['ca_ba'] = df['Province'].map(CA_BA_MAP)
+        # NOTE: 'Ontario' destination is unmatched, March 2024.
+        df['us_ba'] = df['Destination'].map(US_BA_MAP)
+
+        # Aggregate export volumes between CA and US by year
+        agg_df = df.groupby(by=['ca_ba', 'us_ba', 'Date'], as_index=False).agg(
+            {'Volume': 'sum'})
+
+        # Aggregate export volumes by CA by year
+        agg_ca = df.groupby(by=['ca_ba', 'Date'], as_index=False).agg(
+            {'Volume': 'sum'}
+        )
+
+        # Save cleaned results to compressed parquet files with Pyarrow backend
+        agg_df.to_parquet(ba_parquet_path, engine="pyarrow", compression="zstd")
+        agg_ca.to_parquet(ca_parquet_path, engine="pyarrow", compression="zstd")
+
+        self.logger.info(
+            "Processed Canadian exports from https://www.cer-rec.gc.ca"
+        )
+        return (agg_df, agg_ca)
+
+    def preprocess_eia930_data(self, force_reprocess: bool = False) -> pd.DataFrame:
+        """Process EIA930 Reference Tables data for referencing balancing
+        authorities to EIA and FERC regions.
+
+        Parameters
+        ----------
+        force_reprocess : bool, default False
+            If true, bypasses existing staged parquet file and re-runs raw processing.
+
+        Returns
+        -------
+        pandas.DataFrame
+            A data frame with 12 columns and indexed by BA_Acronym.
+
+            - "BA_Name", str
+            - "Time Zone", str
+            - "EIA_Region_Abbr", str
+            - "EIA_Region", str
+            - "Generation Only BA", str
+            - "Demand by BA Subregion", str
+            - "U.S. BA", str
+            - "Active BA", str
+            - "Activation Date", str
+            - "Retirement Date", str
+            - "FERC_Region", str
+            - "FERC_Region_Abbr", str
+
+        Notes
+        -----
+        BA-to-FERC mapping is based on an intermediate EIA-to-FERC map,
+        which was completed as a part of Electricity Grid Mix Explorer v4.2.
+        This is a duplicate method of :func:`read_ba_codes` in utils.py.
+        """
+        # Take advantage of staged parquet
+        parquet_path = self.staged_dir / "eia930_reference_table.parquet"
+
+        if not force_reprocess and parquet_path.is_file():
+            self.logger.info(
+                "Loading staged EIA-930 reference table from Parquet..."
+            )
+            df = pd.read_parquet(parquet_path, dtype_backend="pyarrow")
+            return df.set_index("BA_Acronym")
+
+        self.logger.info("Processing raw EIA-930 reference table from Excel...")
+
+        # HOTFIX:
+        # Use region abbreviation to avoid naming conflicts [250508; TWD];
+        # see also Issue 291.
+        EIA_to_FERC = {
+            "CAL": "CAISO",
+            "CAR": "Southeast",
+            "CENT": "SPP",
+            "SPSO": "SPP",  # new; double-check [250508; TWD]
+            "TEX": "ERCOT",
+            "FLA": "Southeast",
+            "MIDA": "PJM",
+            "MIDW": "MISO",
+            "NE": "ISO-NE",
+            "NY": "NYISO",
+            "NW": "Northwest",
+            "SE": "Southeast",
+            "SW": "Southwest",
+            "TEN": "Southeast",
+            # Add Canada and Mexico
+            "CAN": "Canada",
+            "MEX": "Mexico",
+            # Add Alaska and Hawaii [25.05.08; TWD]
+            "AKGD": "Alaska",
+            "HIOA": "Hawaii",
+        }
+        FERC_ABBR = {
+            "CAISO": "CAISO",
+            "ERCOT": "ERCOT",
+            "ISO-NE": "ISO-NE",
+            "MISO": "MISO",
+            "Northwest": "NW",
+            "NYISO": "NYISO",
+            "PJM": "PJM",
+            "Southeast": "SE",
+            "Southwest": "SW",
+            "SPP": "SPP",
+            # Add Canada and Mexico
+            "Canada": "CAN",
+            "Mexico": "MEX",
+            # Add Alaska and Hawaii
+            "Alaska": "AK",
+            "Hawaii": "HI",
+        }
+        df = self.load_eia930_data()
+        df = df.rename(columns={
+            'BA Code': 'BA_Acronym',
+            'BA Name': 'BA_Name',
+            'Region/Country Code': 'EIA_Region_Abbr',
+            'Region/Country Name': 'EIA_Region',
+        })
+
+        # HOTFIX: missing BAs [25.05.08; TWD]
+        # Sources:
+        #   https://www.energy.gov/femp/balancing-authority-lookup-tool
+        #   https://bedes.lbl.gov/bedes-online/egrid-subregion-code
+        #   https://www.epa.gov/egrid/detailed-data
+        #   https://www.timeanddate.com/time/zone/usa/alaska
+        tmp_dict = {
+            'BA_Acronym': [
+                'GRIS', 'AMPL', 'CEA', 'HECO'],
+            'BA_Name': [
+                'Gridforce South',
+                'Anchorage Municipal Light & Power',
+                'Chugach Electric Assn Inc',
+                'Hawaiian Electric Co Inc'],
+            'EIA_Region_Abbr': [
+                'SPSO', 'AKGD', 'AKGD', 'HIOA'],
+            'EIA_Region': [
+                'SPP South',
+                'Alaska Grid',
+                'Alaska Grid',
+                'Oahu Hawaii Power Grid'],
+            'U.S. BA': [
+                'Yes', 'Yes', 'Yes', 'Yes'],
+            'Time Zone': [
+                'Central', 'Alaska', 'Alaska', 'Hawaii'],
+            'Active BA': [
+                'Unknown', 'Unknown', 'Unknown', 'Unknown'],
+            'Generation Only BA': [
+                'Unknown', 'Unknown', 'Unknown', 'Unknown'],
+            'Demand by BA Subregion': [
+                'Unknown', 'Unknown', 'Unknown', 'Unknown'],
+        }
+        # Remove any new codes already represented in the reference table.
+        for _code in tmp_dict['BA_Acronym']:
+            if _code in df['BA_Acronym'].values:
+                _idx = tmp_dict["BA_Acronym"].index(_code)
+                for k in tmp_dict.keys():
+                    tmp_dict[k].pop(_idx)
+        # Append new codes
+        df = pd.concat([df, pd.DataFrame(tmp_dict)], ignore_index=True)
+
+        df['FERC_Region'] = df['EIA_Region_Abbr'].map(EIA_to_FERC)
+        df['FERC_Region_Abbr'] = df['FERC_Region'].map(FERC_ABBR)
+
+        # Save to staged parquet
+        df.to_parquet(parquet_path, engine="pyarrow", compression="zstd")
+        self.logger.info(
+            "Successfully processed and staged EIA-930 reference table to "
+            "Parquet."
+        )
+
+        return df.set_index("BA_Acronym")
+
+    def preprocess_eia_plant_data(self, year: Optional[int] = None) -> pd.DataFrame:
+        """Cleans, normalizes columns, and structures raw EIA plant tables into eLCI format."""
+        raw_df = self.load_eia860_plant(year)
+
+        # Example harmonization steps:
+        # 1. Normalize column names (strip whitespace, lowercase)
+        raw_df.columns = [c.strip().lower().replace(" ", "_") for c in raw_df.columns]
+
+        # 2. Filter or map facility metadata to match standard eLCI schema
+        # (Translating raw EIA fields into relational dimension structures)
+        return raw_df
+
+    def preprocess_energyfutures_data(self, force_reprocess: bool = False) -> pd.DataFrame:
+        """Process the Canadian electricity generation data from CER-REC.
+
+        Parameters
+        ----------
+        force_reprocess : bool, default False
+            If True, bypasses existing staged parquet file and re-runs raw processing.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Processed Canadian electricity generation ratios by province, year,
+            and fuel category.
+
+        Raises
+        ------
+        ValueError
+            Failed to find reference scenario in the CER-REC CSV file.
+
+        Notes
+        -----
+        These steps are taken from NETL workbook,
+        electricity-generation-2021.xlsx, where a pivot table was
+        implemented to calculate the electricity mix percentages for each
+        variable (fuel category) from each year and region.
+
+        This method is based on :func:`read_canadian_mix` from
+        import_impacts.py.
+        """
+        # Take advantage of staged parquet files
+        parquet_filename = f"energyfutures_generation_{self.config.energyfutures_year}.parquet"
+        parquet_path = self.staged_dir / parquet_filename
+
+        if not force_reprocess and parquet_path.is_file():
+            self.logger.info(f"Loading staged Energy Futures generation data for year {self.config.energyfutures_year} from Parquet...")
+            return pd.read_parquet(parquet_path, dtype_backend="pyarrow")
+
+        self.logger.info(f"Processing raw Energy Futures generation data for year {self.config.energyfutures_year} from CSV...")
+        df = self.load_energyfutures_data()
+
+        # Filter the scenario
+        if 'Current Policy' in df['Scenario'].values:
+            # 2021
+            q_val = 'Current Policy'
+        elif 'Current Measures' in df['Scenario'].values:
+            # 2023 and 2026
+            q_val = 'Current Measures'
+        elif 'Reference' in df['Scenario'].values:
+            # 2019, 2020
+            q_val = 'Reference'
+        else:
+            raise ValueError("Failed to find reference scenario!")
+        df = df.query("Scenario == '%s'" % q_val).copy()
+
+        # Fix the variable column name (found in 2019 CSV)
+        df = df.rename(columns={'Variable_English': 'Variable'})
+
+        # Calculate the generation ratio
+        # the fuel sums
+        a = df.groupby(by=['Year', 'Region', 'Variable']).agg({'Value': "sum"})
+        # the region sums
+        b = df.groupby(by=['Year', 'Region']).agg({'Value': "sum"})
+        b = b.rename(columns={'Value': 'Total'})
+        # add region sums to region+fuel sums
+        a = a.merge(b, left_index=True, right_index=True)
+        # calculate percentages
+        a['Generation_Ratio'] = a['Value']/a['Total']
+        a = a.reset_index()
+
+        # Map fuel category names
+        f_cat_map = {
+            'Biomass / Geothermal': 'BIOMASS',
+            'Coal & Coke': 'COAL',
+            'Hydro / Wave / Tidal': 'HYDRO',
+            'Natural Gas':  'GAS',
+            'Oil':  'OIL',
+            'Solar': 'SOLAR',
+            'Uranium':  'NUCLEAR',
+            'Wind': 'WIND',
+        }
+        a['FuelCategory'] = a["Variable"].map(f_cat_map)
+        if a['FuelCategory'].isna().sum() > 0:
+            self.logger.warning("Failed to match all Canadian fuel categories!")
+
+        # Clean-up unused columns:
+        a = a.drop(columns="Variable")
+        if "Value" in a.columns:
+            a = a.drop(columns="Value")
+        if "Total" in a.columns:
+            a = a.drop(columns="Total")
+        df = a.rename(columns={'Region': 'Subregion'}).copy()
+
+        # Map subregion to BA codes
+        # NOTE: Alberta, Saskatchewan (and Mexico and others) are not paired
+        #       to a BA because they do not show up in the trading.
+        # NOTE: 'Newfoundland and Labrador' has no BA name in BA_Codes.xlsx
+        canada_subregion_map = {
+            "British Columbia": "BCHA",
+            "Quebec": "HQT",
+            "Ontario": "IESO",
+            "Manitoba": "MHEB",
+            "New Brunswick": "NBSO",
+            "Newfoundland and Labrador": "NEWL",
+        }
+        df['Code'] = df["Subregion"].map(canada_subregion_map)
+        if df['Code'].isna().sum() > 0:
+            m_regions = df[df["Code"].isna()]["Subregion"].unique()
+            m_regions = [x for x in m_regions]
+            m_regions = ", ".join(m_regions)
+            self.logger.warning(
+                "Failed to match Canadian regions (%s) to BA code!" % m_regions)
+
+        # Map BA codes to their names.
+        ba_codes = self.preprocess_eia930_data()
+        df["Balancing Authority Name"] = df["Code"].map(ba_codes["BA_Name"])
+
+        # Clean-up step:
+        # Rename columns, drop unused columns, and drop missing rows.
+        df = df.rename(
+            columns={
+                "Subregion": "Province",
+                "Generation_Ratio": "FuelCategory_fraction",
+            },
+        )
+        if "Electricity" in df.columns:
+            df = df.drop(columns=["Electricity"])
+        df = df.dropna(subset=["Code"])
+
+        # Save cleaned results to parquet
+        df.to_parquet(parquet_path, engine="pyarrow", compression="zstd")
+        self.logger.info(
+            "Successfully processed and staged Energy Futures year "
+            f"{self.config.energyfutures_year} to Parquet."
+        )
+
+        return df
