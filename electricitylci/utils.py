@@ -35,9 +35,10 @@ from electricitylci.globals import COAL_BASIN_CODES
 __doc__ = """Small utility functions for use throughout the repository.
 
 Last updated:
-    2026-03-26
+    2026-11-18
 
 Changelog:
+    -   [26.11.18]: Fix the return in a finally block
     -   [26.03.26]: Fix long subfolder paths in archive background data
     -   [26.03.17]: Update stewi inventory years
     -   [26.02.10]: New filter out zero helper function
@@ -1028,8 +1029,7 @@ def download_edx(resource_id, api_key, output_dir):
             logging.debug("Response:", response.json())
         except Exception:
             logging.debug("Non-JSON response:", response.text)
-        finally:
-            return (False, None)
+        return (False, None)
 
 
 def download_unzip(url, unzip_path):
