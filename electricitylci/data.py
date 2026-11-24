@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# config.py
+# data.py
 #
 ##############################################################################
 # DOCUMENTATION
@@ -10,13 +10,30 @@ __doc__ = """
 
 Changelog
 ---------
+2026-11-24:
+- Convert `read_bulk_zip` to handle one dataset at-a-time (if requested).
+- Add date filter to `_rows_to_tidy` for EIA930 bulk operator data.
+- Create `ba_codes` and `ferc_list` class properties.
+- Refactor `_rows_to_tidy` -> `rows_to_tidy` to parse to and from regions for
+  interchange data.
+- Replace ba_cols with EIA region code API fetch.
+- Upgrade `read_bulk_api` (in bulk_eia_data.py) and test
+- TODO: consider 'keep_hawaii' configuration parameter.
+- TODO: move on to next data API (e.g., CEMS)
+- TODO: create an 'init' method that creates a logger and accesses all required
+  datasets (based on config setting)
+
+2026-11-19:
+- Begin EIA930 bulk data management (`load_eia930_dataset`)
+- Moved methods from eia_io_trading.py to bulk_eia_data.py for reuse.
+
 2026-11-18:
 - Upgrade xlrd Excel engine to python-calamine.
 - Implement parquet file staging for EIA860
 - Create method to wipe out staged parquets.
-- TODO: move on to next data API (e.g., CEMS)
 
 2026-11-17:
+- Use 'ebm' virtual environment (Python 3.14)
 - Created DataManager class with three pillars:
     1. Flexible-Year Data Readers (raw from data store)
     2. API Downloader Methods (from internet to data store)
@@ -25,8 +42,8 @@ Changelog
 
 Methods managed
 ---------------
-- eia860_balancing_authority
--
+- EIA860
+- EIA930
 
 Methods tagged for execution class
 ----------------------------------
@@ -48,6 +65,8 @@ import pandas as pd
 import requests
 from pyarrow import ArrowTypeError
 
+from electricitylci.bulk_eia_data import read_bulk_api
+from electricitylci.bulk_eia_data import read_bulk_zip
 from electricitylci.config import Config
 from electricitylci.globals import EIA860_BASE_URL
 from electricitylci.utils import download
@@ -90,6 +109,10 @@ class DataManager:
     )
     '''tuple : all valid dataset keys supported by load_eia860_sheet'''
 
+    EIA_BULK_ZIP = 'EBA.zip'
+    '''str : The EBA.zip filename for EIA930 bulk operator data.'''
+
+
     # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
     # Class Initialization
     # ////////////////////////////////////////////////////////////////////////
@@ -113,6 +136,7 @@ class DataManager:
         self.staged_dir.mkdir(parents=True, exist_ok=True)
 
         # Static API URLs
+        # TODO: Should these static URLs be class variables (rather than instance variables)?
         self.cer_rec_url: str = (
             "https://www.cer-rec.gc.ca/en"
             "/data-analysis/energy-commodities/electricity/statistics"
@@ -129,6 +153,27 @@ class DataManager:
     # Class Properties
     # ////////////////////////////////////////////////////////////////////////
     @property
+    def ba_codes(self) -> list[str]:
+        """Return a list of balancing authority short codes (EIA930 ref).
+        Notably, drops Hawaii (HI), Canada, and Mexico BA codes."""
+        ba_df = self.preprocess_eia930_ref_data()
+
+        # HOTFIX: drop Hawaii (HECO) [26.03.19; TWD]
+        # NOTE: Hawaii does not trade with other BA regions and the generation
+        # processes for this BA are currently dropped.
+        # TODO: consider making this a configuration setting (e.g., keep_hi).
+        ba_df = ba_df.drop("HECO")
+
+        # HOTFIX: remove Canada and Mexico from U.S. BA list [26.03.19; TWD]
+        ca_filt = ba_df['EIA_Region'] != 'Canada'
+        mx_filt = ba_df['EIA_Region'] != 'Mexico'
+        us_ba_acronyms = sorted(list(
+            ba_df.loc[(ca_filt & mx_filt), :].index.values
+        ))
+
+        return us_ba_acronyms
+
+    @property
     def eia860_dataset_keys(self) -> list[str]:
         """Returns a sorted list of all valid EIA-860 dataset keys."""
         return sorted(list(self.SUPPORTED_EIA860_DATASETS))
@@ -141,6 +186,15 @@ class DataManager:
             f"{self.config.energyfutures_year}/"
             f"electricity-generation-{self.config.energyfutures_year}.csv"
         )
+
+    @property
+    def ferc_codes(self) -> list[str]:
+        """Return list of FERC region abbreviations based on EIA930 ref table."""
+        ba_df = self.preprocess_eia930_ref_data()
+        ba_df = ba_df.drop("HECO")
+        df_BA_NA = ba_df.reset_index()  # BAs of North America (BA_NA)
+        ferc_list = df_BA_NA['FERC_Region_Abbr'].unique().tolist()
+        return sorted(ferc_list)
 
     # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
     # Class Static Methods
@@ -229,6 +283,17 @@ class DataManager:
         return df
 
     @staticmethod
+    def _parse_timestamp(raw_dates: list) -> pd.DatetimeIndex:
+        """Shared robust timestamp parser for EIA-930 raw data points."""
+        try:
+            return pd.to_datetime(raw_dates, utc=True, format='%Y%m%dT%HZ')
+        except ValueError:
+            try:
+                return pd.to_datetime([d + ":00" for d in raw_dates], format='%Y%m%dT%H%z')
+            except ValueError:
+                return pd.to_datetime(raw_dates)
+
+    @staticmethod
     def _safe_convert_to_pyarrow(df: pd.DataFrame, max_retries: int = 10) -> pd.DataFrame:
         """
         Iteratively convert a DataFrame to pyarrow backend dtypes, catching
@@ -265,6 +330,9 @@ class DataManager:
 
         return df.convert_dtypes(dtype_backend="pyarrow")
 
+    # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
+    # Class Methods
+    # ////////////////////////////////////////////////////////////////////////
     def clear_staged_cache(self, dataset: Optional[str] = None) -> int:
         """
         Clear staged Parquet files from the local cache directory.
@@ -656,7 +724,86 @@ class DataManager:
 
         return matches[0]
 
-    def load_eia930_data(self):
+    def load_eia930_dataset(self, dataset_type: str) -> pd.DataFrame:
+        """
+        Unified loader for EIA-930 datasets ('net_gen', 'interchange',
+        'demand'). Checks local Parquet cache first; if missing, fetches from
+        ZIP or API, stages to Parquet, and returns the tidy DataFrame.
+
+        Parameters
+        ----------
+        dataset_type : str
+            The dataset type requested (e.g., 'net_gen', 'interchange' or
+            'demand')
+        """
+        yr = self.config.NETL_IO_trading_year
+        parquet_filename = f"eia930_{dataset_type}_{yr}.parquet"
+        parquet_path = Path(self.staged_dir) / parquet_filename
+
+        # 1. Return instantly if Parquet cache exists
+        if parquet_path.exists():
+            logging.info(
+                f"Loading staged EIA-930 {dataset_type} from cache: "
+                f"{parquet_filename}"
+            )
+            return pd.read_parquet(
+                parquet_path, engine="pyarrow", dtype_backend="pyarrow"
+            )
+
+        # 2. Otherwise, ingest via configured source (ZIP vs API)
+        logging.info(
+            f"Parquet cache missing for EIA-930 {dataset_type} ({yr}). "
+            "Ingesting raw source..."
+        )
+
+        if self.config.use_eia_bulk_zip:
+            # ZIP ingestion parses all 3 datasets at once; cache all three to
+            # avoid redundant work
+            logging.info(f"Requesting {dataset_type} from bulk zip...")
+            df = self._read_bulk_zip_to_tidy(dataset_type, yr)
+
+            # Save to respective parquet caches
+            self._save_staged_parquet(df, parquet_filename)
+            return df
+        else:
+            logging.info(f"Requesting {dataset_type} from bulk API...")
+            # API ingestion fetches per dataset
+            df = self._read_bulk_api_dataset(dataset_type, yr)
+            self._save_staged_parquet(df, parquet_filename)
+            return df
+
+    def _save_staged_parquet(self, df: pd.DataFrame, filename: str) -> None:
+        """Helper to safely convert and write Zstd-compressed Parquet."""
+        parquet_path = Path(self.staged_dir) / filename
+
+        # Ensure PyArrow compatible types before writing
+        df = self._safe_convert_to_pyarrow(df)
+        df.to_parquet(parquet_path, engine="pyarrow", compression="zstd", index=False)
+
+    def _read_bulk_zip_to_tidy(self, dataset_type : str, target_year : int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """Parse EBA.zip and convert raw JSON lines directly into a tidy
+        data frame for a given target year."""
+        zip_folder = self.get_eia930_dir()
+        zip_path = zip_folder / self.EIA_BULK_ZIP
+        df = read_bulk_zip(
+            zip_path, self.config.bypass_bulk_vintage, dataset_type
+        )
+
+        return self.rows_to_tidy(df, dataset_type, target_year)
+
+    def _read_bulk_api_dataset(self, dataset_type: str, yr: int) -> pd.DataFrame:
+        """Queries the EIA API for a specific dataset, parses rows, and returns a tidy DataFrame."""
+        rows = read_bulk_api(self.config.eia_api_key, yr, dataset_type)
+        if dataset_type == 'net_gen':
+            return self.rows_to_tidy(rows, 'net_gen', yr)
+        elif dataset_type == 'demand':
+            return self.rows_to_tidy(rows, 'demand', yr)
+        elif dataset_type == 'interchange':
+            return self.rows_to_tidy(rows, 'interchange', yr)
+        else:
+            raise ValueError(f"Unknown EIA-930 dataset type: {dataset_type}")
+
+    def load_eia930_ref_data(self):
         """Read the EIA 930 Reference Table workbook."""
         data_store = self.get_eia930_dir()
         data_path = Path(self.eia930_url)
@@ -714,6 +861,89 @@ class DataManager:
 
         # Load with pyarrow backend for memory efficiency during joins
         return pd.read_parquet(matches[0], dtype_backend="pyarrow")
+
+    def rows_to_tidy(self, rows: list, data_type: str, target_year: int) -> pd.DataFrame:
+        """Robustly convert raw EIA 930 API or ZIP JSON rows into a clean tidy DataFrame for the target year, erroring when data type or target year
+        have no associated data available."""
+        tuple_list = []
+
+        # Define columns upfront based on dataset type to avoid assignment
+        # overhead in loop
+        is_interchange = (data_type == 'interchange')
+        val_col_name = 'interchange' if is_interchange else data_type
+        df_cols = ['from_region', 'to_region', 'datetime', val_col_name] if is_interchange else ['region', 'datetime', val_col_name]
+
+        for row in rows:
+            data_points = row.get('data', [])
+            if not data_points:
+                continue
+
+            raw_dates = [x[0] for x in data_points]
+            try:
+                date_time = self._parse_timestamp(raw_dates)
+            except Exception:
+                logging.warning(f"Failed to convert timestamps for {row.get('series_id')}")
+                continue
+
+            values = [x[1] for x in data_points]
+            series_id = row.get('series_id', '')
+
+            # Extract region cleanly based on series naming convention
+            if is_interchange:
+                try:
+                    from_region = series_id.split('-')[0][4:]
+                    to_region = series_id.split('-')[1][:-5]
+                except IndexError:
+                    logging.warning(f"Could not parse interchange regions from series_id: {series_id}")
+                    continue
+
+                for dt, val in zip(date_time, values):
+                    tuple_list.append((from_region, to_region, dt, val))
+            else:
+                # Robust extraction for Demand ('D') and Net Generation ('NG')
+                try:
+                    # Method 1 relies on EIA's dot-driven field schema, and
+                    # is generally better, albeit should give identical results
+                    # to Method 2.
+                    # For example: 'EBA.CISO-ALL.D.H' -> parts[1] is
+                    #   'CISO-ALL' -> split('-')[0] is 'CISO'
+                    parts = series_id.split('.')
+                    region = parts[1].split('-')[0] if len(parts) > 1 else series_id.split('-')[0][4:]
+                except Exception:
+                    # Method 2 is a slice and dice fingers-crossed method that
+                    # assumes the structure 'EBA.REGION-SUBREGION'.
+                    region = series_id.split('-')[0][4:]
+
+                for dt, val in zip(date_time, values):
+                    tuple_list.append((region, dt, val))
+
+        if not tuple_list:
+            raise ValueError(f"No raw data parsed for {data_type}!")
+
+        df = pd.DataFrame(tuple_list, columns=df_cols)
+
+        # Add strict year filter.
+        df["datetime"] = pd.to_datetime(df["datetime"])
+        df = df[df["datetime"].dt.year == target_year].copy()
+
+        # Error if no data available for requested year:
+        if df.empty:
+            raise ValueError(
+                "The EIA930 bulk zip archive does not contain any records for "
+                f"the target year, {target_year}. Note that recent bulk zip "
+                "downloads have a truncated history. Consider using the API "
+                "loader or providing a vintage EBA.zip archive for your year."
+            )
+
+        # Convert the region codes to pyarrow strings:
+        region_cols = ['from_region', 'to_region'] if is_interchange else ['region']
+        for col in region_cols:
+            df[col] = df[col].astype("string[pyarrow]")
+
+        df[val_col_name] = pd.to_numeric(df[val_col_name], errors="coerce")
+
+        logging.info(f"Finished tidying {data_type}")
+        return df.convert_dtypes(dtype_backend="pyarrow")
 
     # ==========================================
     # PILLAR 2: API Downloader Methods
@@ -910,7 +1140,7 @@ class DataManager:
         )
         return (agg_df, agg_ca)
 
-    def preprocess_eia930_data(self, force_reprocess: bool = False) -> pd.DataFrame:
+    def preprocess_eia930_ref_data(self, force_reprocess: bool = False) -> pd.DataFrame:
         """Process EIA930 Reference Tables data for referencing balancing
         authorities to EIA and FERC regions.
 
@@ -998,7 +1228,7 @@ class DataManager:
             "Alaska": "AK",
             "Hawaii": "HI",
         }
-        df = self.load_eia930_data()
+        df = self.load_eia930_ref_data()
         df = df.rename(columns={
             'BA Code': 'BA_Acronym',
             'BA Name': 'BA_Name',
@@ -1184,7 +1414,7 @@ class DataManager:
                 "Failed to match Canadian regions (%s) to BA code!" % m_regions)
 
         # Map BA codes to their names.
-        ba_codes = self.preprocess_eia930_data()
+        ba_codes = self.preprocess_eia930_ref_data()
         df["Balancing Authority Name"] = df["Code"].map(ba_codes["BA_Name"])
 
         # Clean-up step:
@@ -1207,3 +1437,21 @@ class DataManager:
         )
 
         return df
+
+
+##############################################################################
+# MAIN
+##############################################################################
+if __name__ == '__main__':
+    config = Config.from_yaml("tyler")
+    data = DataManager(config)
+    data.config.get_logger()
+
+    # Test bulk zip reader.
+    data.config.use_eia_bulk_zip = True
+    data.config.bypass_bulk_vintage = True
+    df = data.load_eia930_dataset("net_gen")
+
+    # Test EIA API
+    data.config.use_eia_bulk_zip = False
+    df = data.load_eia930_dataset("net_gen")

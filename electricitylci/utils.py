@@ -35,9 +35,10 @@ from electricitylci.globals import COAL_BASIN_CODES
 __doc__ = """Small utility functions for use throughout the repository.
 
 Last updated:
-    2026-11-18
+    2026-11-24
 
 Changelog:
+    -   [26.11.24]: New BA abbr list getter
     -   [26.11.18]: Fix the return in a finally block
     -   [26.03.26]: Fix long subfolder paths in archive background data
     -   [26.03.17]: Update stewi inventory years
@@ -72,6 +73,7 @@ __all__ = [
     "find_file_in_folder",
     "find_upstream_location",
     "find_worksheet_header_row",
+    "get_ba_abbr_list",
     "get_ba_map",
     "get_logger",
     "get_nrel_rec",
@@ -1335,6 +1337,15 @@ def find_worksheet_header_row(workbook, worksheet, keywords, num_rows_to_scan):
         logging.error("Unexpected error, %s" % str(e))
 
     return  header_row_index
+
+
+def get_ba_abbr_list(keep_hawaii=False):
+    """Helper method to return list of balancing authority short codes with or without HECO."""
+    ba_map = get_ba_map()
+    ba_list = sorted(list(ba_map.values()))
+    if not keep_hawaii:
+        ba_list = [x for x in ba_list if x != 'HECO']
+    return ba_list
 
 
 def get_ba_map():
