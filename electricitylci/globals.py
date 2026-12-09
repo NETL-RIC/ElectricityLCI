@@ -20,7 +20,7 @@ __doc__ = """Define paths, variables, and functions used across several
 modules.
 
 Last updated:
-    2026-11-17
+    2026-12-08
 """
 
 
@@ -161,6 +161,25 @@ FUEL_CAT_CODES = {
     'WO': 'OIL',        # Waste/other oil
     'WOC': 'COAL',      # Waste coal
 }
+
+MISSING_TOKENS = {"", ".", "NA", "N/A", "nan", "None", "<NA>"}
+'''dict : Tokens used to indicate missing data.'''
+
+MONTHS = (
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+)
+'''tuple: Twelve months long-spelling lowercase.'''
 
 US_STATES = {
     'AK': 'Alaska',

@@ -10,6 +10,16 @@ __doc__ = """
 
 Changelog
 ---------
+
+2026-12-08:
+- Start `build_cache` method, which reads config and gathers data.
+- Incorporate and upgrade `find_file_in_folder` method.
+- Create separate `_clean_df_column_names` static method.
+- Two new properties to read local CSV datasets.
+- Read methods for EIA 7A (no parquet)
+- Load methods for EIA 923 schedules.
+- Pick up with coal_upstream (e.g., FIPS codes)
+
 2026-11-24:
 - Convert `read_bulk_zip` to handle one dataset at-a-time (if requested).
 - Add date filter to `_rows_to_tidy` for EIA930 bulk operator data.
@@ -19,7 +29,7 @@ Changelog
 - Replace ba_cols with EIA region code API fetch.
 - Upgrade `read_bulk_api` (in bulk_eia_data.py) and test
 - TODO: consider 'keep_hawaii' configuration parameter.
-- TODO: move on to next data API (e.g., CEMS)
+- TODO: move on to next data API (e.g., EIA923, AMPT or CEMS)
 - TODO: create an 'init' method that creates a logger and accesses all required
   datasets (based on config setting)
 
@@ -40,9 +50,15 @@ Changelog
     3. Pre-Processing & Harmonization (from raw to parquet)
 - Handles for CER-REC, EIA930 (ba_codes), and Energy Futures (Canadian elect.)
 
+2026-11-10:
+- Create milestone 4.0 on GitHub (close milestone 2.1)
+- Begin SI assistant for refactoring.
+- Pick up with CONFIG and DATA manager designs.
+
 Methods managed
 ---------------
 - EIA860
+- EIA923
 - EIA930
 
 Methods tagged for execution class
@@ -55,10 +71,11 @@ Methods tagged for execution class
 ##############################################################################
 # REQUIRED MODULES
 ##############################################################################
+import importlib.util
 from importlib.resources import files, as_file
 import logging
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Union, Callable
 
 from appdirs import user_data_dir
 import pandas as pd
@@ -69,8 +86,12 @@ from electricitylci.bulk_eia_data import read_bulk_api
 from electricitylci.bulk_eia_data import read_bulk_zip
 from electricitylci.config import Config
 from electricitylci.globals import EIA860_BASE_URL
+from electricitylci.globals import EIA923_BASE_URL
+from electricitylci.globals import MISSING_TOKENS
+from electricitylci.globals import MONTHS
 from electricitylci.utils import download
 from electricitylci.utils import download_unzip
+from electricitylci.utils import read_spreadsheet_ml
 
 
 ##############################################################################
@@ -109,9 +130,57 @@ class DataManager:
     )
     '''tuple : all valid dataset keys supported by load_eia860_sheet'''
 
+    BOILER_FUEL_MONTHLY_PREFIXES: tuple[str, ...] = (
+        "quantity_of_fuel_consumed",
+        "mmbtu_per_unit",
+        "sulfur_content",
+        "ash_content",
+    )
+    '''tuple : EIA 923 boiler fuel worksheet monthly data prefixes.'''
+
     EIA_BULK_ZIP = 'EBA.zip'
     '''str : The EBA.zip filename for EIA930 bulk operator data.'''
 
+    GEN_FUEL_MONTHLY_PREFIXES: tuple[str, ...] = (
+        "quantity",
+        "elec_quantity",
+        "mmbtuper_unit",
+        "tot_mmbtu",
+        "elec_mmbtu",
+        "netgen",
+    )
+    '''tuple : EIA 923 generation and fuel worksheet numeric column header prefixes.'''
+
+    SCHED8_AEC_STRING_COLS: tuple[str, ...] = (
+        "plant_id",
+        "name_of_environmental_equipment_or_technology_type",
+        "pm_control_id",
+        "so2_control_id",
+        "nox_control_id",
+        "mercury_control",
+        "status",
+        "pm_test_date",
+        "so2_test_date",
+        "year",
+    )
+    '''tuple : Formatted column headers for string-formatted Schedule 8c AEC.'''
+
+    SCHED8_AEC_NUMERIC_COLS: tuple[str, ...] = (
+        "hours_in_service",
+        "nox_emission_rate_entire_year_lbs_mmbtu",
+        "nox_emission_rate_may_through_september_lbs_mmbtu",
+        "pm_emissions_rate_lbs_mmbtu",
+        "pm_removal_efficiency_rate_at_annual_operating_factor",
+        "pm_tested_efficiency_removal_at_100_load",
+        "so2_removal_efficiency_rate_at_annual_operating_factor",
+        "so2_tested_efficiency_removal_at_100_load",
+        "fgd_sorbent_quantity_thousand_tons",
+        "fgd_electricity_consumption_megawatthours",
+        "mercury_removal_efficiency",
+        "mercury_emission_rate",
+        "acid_gas_removal_efficiency",
+    )
+    '''tuple : Formatted column headers for number-formatted Schedule 8c AEC.'''
 
     # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
     # Class Initialization
@@ -174,6 +243,32 @@ class DataManager:
         return us_ba_acronyms
 
     @property
+    def coal_basins_to_state(self) -> pd.DataFrame:
+        """Return data frame of U.S. state abbrev with up to two coal basins."""
+        file_name = "coal_state_to_basin.csv"
+        data_path = self.get_packaged_data_path(file_name)
+        try:
+            df = self._read_csv_to_pd(data_path)
+        except (OSError, FileNotFoundError) as e:
+            self.logger.error("%s" % str(e))
+            raise
+        else:
+            return df
+
+    @property
+    def eia_to_netl_basins(self) -> pd.DataFrame:
+        """Return data frame of EIA-to-NETL basin name pairings."""
+        file_name = "eia_to_netl_basin.csv"
+        data_path = self.get_packaged_data_path(file_name)
+        try:
+            df = self._read_csv_to_pd(data_path)
+        except (OSError, FileNotFoundError) as e:
+            self.logger.error("%s" % str(e))
+            raise
+        else:
+            return df
+
+    @property
     def eia860_dataset_keys(self) -> list[str]:
         """Returns a sorted list of all valid EIA-860 dataset keys."""
         return sorted(list(self.SUPPORTED_EIA860_DATASETS))
@@ -200,6 +295,53 @@ class DataManager:
     # Class Static Methods
     # ////////////////////////////////////////////////////////////////////////
     @staticmethod
+    def _coerce_numeric_cols(df: pd.DataFrame, columns: list[str] | tuple[str, ...]) -> pd.DataFrame:
+        """Clean missing markers (e.g. '.') and coerce columns to numeric before PyArrow cast."""
+        for col in columns:
+            if col in df.columns:
+                cleaned = (
+                    df[col]
+                    .astype("string")
+                    .str.strip()
+                    .replace({token: pd.NA for token in MISSING_TOKENS})
+                )
+                df[col] = pd.to_numeric(cleaned, errors="coerce")
+        return df
+
+    @staticmethod
+    def _normalize_str_ids(df: pd.DataFrame,
+                           columns: tuple[str, ...]) -> pd.DataFrame:
+        """Normalize identifier columns to clean ``string[pyarrow]`` values."""
+        for col in columns:
+            if col in df.columns:
+                cleaned = (
+                    df[col]
+                    .astype("string")
+                    .str.strip()
+                    .str.replace(r"\.0$", "", regex=True)
+                    .replace({"": pd.NA, "nan": pd.NA, "None": pd.NA, "<NA>": pd.NA})
+                )
+                df[col] = cleaned.astype("string[pyarrow]")
+        return df
+
+    @staticmethod
+    def _read_csv_to_pd(file_path) -> pd.DataFrame:
+        file_path = Path(file_path)
+        err_str = "Failed to read, %s, from %s!" % (
+            file_path.name, str(file_path.parent)
+        )
+        if file_path.is_file():
+            try:
+                df = pd.read_csv(file_path)
+            except Exception as e:
+                err_str += " %s" % str(e)
+                raise OSError(err_str)
+            else:
+                return df
+        else:
+            raise FileNotFoundError(err_str)
+
+    @staticmethod
     def _remove_table_note(df: pd.DataFrame) -> pd.DataFrame:
         """Remove trailing 'NOTE:' footer rows present in EIA-860 worksheets."""
         if df.empty:
@@ -212,6 +354,28 @@ class DataManager:
         return df
 
     @staticmethod
+    def _resolve_excel_engine(preferred: str = "calamine") -> str:
+        """Return a supported Excel engine name without triggering default warnings."""
+        if preferred == "calamine" and importlib.util.find_spec("python_calamine") is not None:
+            return "calamine"
+        return "openpyxl"
+
+    @staticmethod
+    def _clean_df_column_names(df: pd.DataFrame) -> pd.DataFrame:
+        """Remove special characters and convert column names to snake case.
+        Based on `_clean_columns` in coal_upstream.py.
+        """
+        df.columns = (
+            df.columns.str.lower()
+            .str.replace(r"[^0-9a-zA-Z\-]+", " ", regex=True)
+            .str.replace("-", "", regex=False)
+            .str.strip()
+            .str.replace(" ", "_", regex=False)
+        )
+        return df
+
+
+    @staticmethod
     def _clean_eia860_columns(df: pd.DataFrame, year: Optional[int] = None) -> pd.DataFrame:
         """Normalize EIA-860 column names to snake_case and harmonize legacy vintage headers."""
         # 1. Strip line breaks and align core keys with EIA-923 before
@@ -222,7 +386,7 @@ class DataManager:
             .str.replace("Plant State", "State", regex=False)
         )
 
-        # 2. Convert to clean snake_case
+        # 2. Convert to clean snake_case (same as _clean_df_column_names).
         df.columns = (
             df.columns.str.lower()
             .str.replace(r"[^0-9a-zA-Z\-]+", " ", regex=True)
@@ -331,8 +495,146 @@ class DataManager:
         return df.convert_dtypes(dtype_backend="pyarrow")
 
     # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
-    # Class Methods
+    # Private Class Methods
     # ////////////////////////////////////////////////////////////////////////
+    def _postprocess_boiler_fuel(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Apply Page 3-specific identifier cleanup before PyArrow conversion."""
+        df = self._normalize_str_ids(df, columns=("plant_id", "boiler_id"))
+        monthly_numeric_cols = [
+            f"{prefix}_{month}"
+            for prefix in self.BOILER_FUEL_MONTHLY_PREFIXES
+            for month in MONTHS
+        ]
+        return self._coerce_numeric_cols(df, monthly_numeric_cols)
+
+    def _postprocess_fuel_receipts(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Apply Page 5-specific identifier cleanup before PyArrow conversion."""
+        return self._normalize_str_ids(
+            df,
+            columns=("plant_id", "coalmine_msha_id", "coalmine_county"),
+        )
+
+    def _postprocess_generation_and_fuel(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Apply Page 1-specific identifier cleanup before PyArrow conversion."""
+        df = self._normalize_str_ids(
+            df,
+            columns=("plant_id", "nuclear_unit_id", "operator_id"),
+        )
+        monthly_numeric_cols = [
+            f"{prefix}_{month}"
+            for prefix in self.GEN_FUEL_MONTHLY_PREFIXES
+            for month in MONTHS
+        ]
+        return self._coerce_numeric_cols(df, monthly_numeric_cols)
+
+    def _postprocess_sched8_aec(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Normalize Schedule 8 Page 8C fields before PyArrow conversion."""
+        df = self._normalize_str_ids(df, columns=self.SCHED8_AEC_STRING_COLS)
+        df = self._coerce_numeric_cols(df, self.SCHED8_AEC_NUMERIC_COLS)
+        return df
+
+    def _read_bulk_zip_to_tidy(self, dataset_type : str, target_year : int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """Parse EBA.zip and convert raw JSON lines directly into a tidy
+        data frame for a given target year."""
+        zip_folder = self.get_eia930_dir()
+        zip_path = zip_folder / self.EIA_BULK_ZIP
+        df = read_bulk_zip(
+            zip_path, self.config.bypass_bulk_vintage, dataset_type
+        )
+
+        return self.rows_to_tidy(df, dataset_type, target_year)
+
+    def _read_bulk_api_dataset(self, dataset_type: str, yr: int) -> pd.DataFrame:
+        """Queries the EIA API for a specific dataset, parses rows, and returns a tidy DataFrame."""
+        rows = read_bulk_api(self.config.eia_api_key, yr, dataset_type)
+        if dataset_type == 'net_gen':
+            return self.rows_to_tidy(rows, 'net_gen', yr)
+        elif dataset_type == 'demand':
+            return self.rows_to_tidy(rows, 'demand', yr)
+        elif dataset_type == 'interchange':
+            return self.rows_to_tidy(rows, 'interchange', yr)
+        else:
+            raise ValueError(f"Unknown EIA-930 dataset type: {dataset_type}")
+
+    def _save_staged_parquet(self, df: pd.DataFrame, filename: str) -> None:
+        """Helper to safely convert data to PyArrow and write Zstd-compressed Parquet."""
+        parquet_path = Path(self.staged_dir) / filename
+
+        # Ensure PyArrow compatible types before writing
+        df = self._safe_convert_to_pyarrow(df)
+        df.to_parquet(
+            parquet_path, engine="pyarrow", compression="zstd", index=False
+        )
+        return df
+
+    def _stage_eia923_table(self,
+                            year: int,
+                            cache_stem: str,
+                            sheet_name: str | int,
+                            skiprows: int,
+                            file_pattern_match: list[str] | tuple[str, ...] = ("2_3_4_5", "xlsx"),
+                            usecols: str | list[str] | None = None,
+                            excel_dtypes: dict[str, type] | None = None,
+                            postprocess: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
+                            force_reprocess: bool = False,
+                            ) -> pd.DataFrame:
+        """A single private method for reading EIA 923 schedule data."""
+        parquet_name = f"{cache_stem}_{year}.parquet"
+        parquet_path = self.staged_dir / parquet_name
+
+        if parquet_path.exists() and not force_reprocess:
+            self.logger.info("Returning data from cached parquet")
+            return pd.read_parquet(
+                parquet_path, engine="pyarrow", dtype_backend="pyarrow"
+            )
+
+        raw_folder = self.get_eia923_dir(year)
+        if not raw_folder.is_dir():
+            self.logger.info(
+                f"Downloading EIA-923 files for {year} into {raw_folder}"
+            )
+            raw_folder.mkdir(parents=True, exist_ok=True)
+            self.download_eia923_data(year)
+
+        # Useful for finding both "2_3_4_5" and "Schedule_8" workbooks.
+        eia923_path, _ = self.find_file_in_folder(
+            folder_path=raw_folder,
+            file_pattern_match=list(file_pattern_match),
+            return_name=True,
+        )
+        if eia923_path is None:
+            raise FileNotFoundError(
+                f"Could not find EIA-923 workbook in {raw_folder}"
+            )
+
+        self.logger.info(
+            f"Reading EIA-923 '{sheet_name}' from {Path(eia923_path).name}"
+        )
+        df = pd.read_excel(
+            eia923_path,
+            sheet_name=sheet_name,
+            skiprows=skiprows,
+            usecols=usecols,
+            dtype=excel_dtypes,
+            engine=self._resolve_excel_engine("calamine"),
+        )
+        df = self._clean_df_column_names(df)
+        if postprocess is not None:
+            df = postprocess(df)
+        df = self._save_staged_parquet(df, parquet_name)
+        self.logger.info(f"Staged EIA-923 data to {parquet_path}")
+        return df
+
+    # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
+    # Public Class Methods
+    # ////////////////////////////////////////////////////////////////////////
+    def build_cache(self):
+        """Populate all required datasets and caches."""
+        # IN PROGRESS---
+
+        # Imports and exports
+        ca_export, ba_to_ba_export = self.preprocess_cer_rec()
+
     def clear_staged_cache(self, dataset: Optional[str] = None) -> int:
         """
         Clear staged Parquet files from the local cache directory.
@@ -380,6 +682,58 @@ class DataManager:
         )
 
         return deleted_count
+
+    def find_file_in_folder(self,
+                            folder_path: str | Path,
+                            file_pattern_match: list[str] | tuple[str, ...],
+                            return_name: bool = True,
+                            ) -> Path | None | tuple[Path | None, str | None]:
+        """Search a folder for files whose filenames contain all target substrings.
+
+        Parameters
+        ----------
+        folder_path : str | Path
+            Directory path to search.
+        file_pattern_match : list[str] | tuple[str, ...]
+            Substrings that must all appear in a file's name.
+        return_name : bool, optional
+            If True, return ``(file_path, file_name)``; otherwise return
+            ``file_path``.
+
+        Returns
+        -------
+        Path | None | tuple[Path | None, str | None]
+            Matched file path (and filename string if ``return_name=True``), or
+            ``None`` (or ``(None, None)``) if no file matches.
+        """
+        target_dir = Path(folder_path)
+        if not target_dir.is_dir():
+            self.logger.warning(f"Directory does not exist: {target_dir}")
+            return (None, None) if return_name else None
+
+        matches: list[Path] = []
+        for entry in sorted(target_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            # Skip Excel / Office temporary lock files (e.g., ~$EIA923_...xlsx)
+            if entry.name.startswith("~$"):
+                continue
+            if all(pat in entry.name for pat in file_pattern_match):
+                matches.append(entry)
+
+        if not matches:
+            return (None, None) if return_name else None
+
+        if len(matches) > 1:
+            self.logger.info(
+                f"Multiple files matched {list(file_pattern_match)} in {target_dir}; "
+                f"using '{matches[-1].name}'."
+            )
+
+        matched_path = matches[-1]
+        if return_name:
+            return matched_path, matched_path.name
+        return matched_path
 
     # ==========================================
     # PILLAR 1: Flexible-Year Data Readers
@@ -445,7 +799,7 @@ class DataManager:
         """Resolve the output directory (where LCI JSON-LD files go)."""
         return self.data_root / "output"
 
-    def get_packaged_data_path(relative_filename: str) -> Path:
+    def get_packaged_data_path(self, relative_filename: str) -> Path:
         """Safely resolve a path to a bundled data file within the electricitylci package."""
         # Point to the root package and navigate into your data directory
         package_data_ref = files("electricitylci").joinpath(
@@ -523,7 +877,8 @@ class DataManager:
             )
 
         target_year = year if year is not None else self.config.eia_gen_year
-        parquet_path = self.staged_dir / f"eia860_{target_year}_{dataset_key}.parquet"
+        parquet_name = f"eia860_{target_year}_{dataset_key}.parquet"
+        parquet_path = self.staged_dir / parquet_name
 
         if not force_reprocess and parquet_path.is_file():
             return pd.read_parquet(
@@ -564,9 +919,7 @@ class DataManager:
         # Post-pone applying pyarrow backend due to table notes.
         df = self._remove_table_note(df)
         df = self._clean_eia860_columns(df, year=target_year)
-        df = self._safe_convert_to_pyarrow(df)
-
-        df.to_parquet(parquet_path, engine="pyarrow", compression="zstd", index=False)
+        df = self._save_staged_parquet(df, parquet_name)
 
         return df[columns] if columns is not None else df
 
@@ -724,6 +1077,208 @@ class DataManager:
 
         return matches[0]
 
+    def load_eia923_boiler_fuel(self,
+                                year: int,
+                                force_reprocess: bool = False,
+                                ) -> pd.DataFrame:
+        """Load EIA-923 Page 3 (Boiler Fuel Data) for ``year``.
+
+        Checks ``self.staged_dir`` for ``eia923_boiler_fuel_{year}.parquet``
+        first. When absent or ``force_reprocess=True``, reads
+        ``Page 3 Boiler Fuel Data`` from the EIA-923 workbook, normalizes
+        identifiers, converts to PyArrow dtypes, and writes a Zstd-compressed
+        Parquet cache.
+
+        Parameters
+        ----------
+        year : int
+            Four-digit Form EIA-923 year.
+        force_reprocess : bool, optional
+            If True, re-read the Excel workbook and overwrite the staged Parquet
+            file. By default False.
+
+        Returns
+        -------
+        pd.DataFrame
+            PyArrow-backed DataFrame of EIA-923 boiler fuel data for ``year``.
+
+        Notes
+        -----
+        Several numeric fields are stored as strings (e.g.,
+        'quantity_of_fuel_consumed', 'mmbtu_per_unit', 'sulfur_content', 'ash_content')
+        """
+        return self._stage_eia923_table(
+            year=year,
+            cache_stem="eia923_boiler_fuel",
+            sheet_name="Page 3 Boiler Fuel Data",
+            skiprows=5,
+            excel_dtypes={
+                "Plant Id": str,
+                "Plant ID": str,
+                "YEAR": str,
+                "NAICS Code": str,
+                "Boiler ID": str,
+            },
+            postprocess=self._postprocess_boiler_fuel,
+            force_reprocess=force_reprocess,
+        )
+
+    def load_eia923_fuel_receipts(self,
+                                  year: int,
+                                  force_reprocess: bool = False,
+                                  fuel_groups: list[str] | tuple[str, ...] | None = None,
+                                  ) -> pd.DataFrame:
+        """Load EIA-923 Page 5 (Fuel Receipts and Costs) data for ``year``.
+
+        Checks ``self.staged_dir`` for a cached Zstd Parquet file first.
+        If absent (or ``force_reprocess=True``), ensures the raw EIA-923
+        workbook is downloaded, reads and cleans the schedule, converts to
+        PyArrow dtypes, and stages the result as Parquet.
+
+        Parameters
+        ----------
+        year : int
+            Four-digit Form EIA-923 year.
+        force_reprocess : bool, optional
+            If True, re-read the source workbook and overwrite the staged
+            Parquet file. By default False.
+        fuel_groups : list[str] | tuple[str, ...] | None, optional
+            Optional filter on ``fuel_group`` (for example,
+            ``["Coal", "Natural Gas"]``).
+            Applied after loading from cache or source so the full year remains
+            staged on disk.
+
+        Returns
+        -------
+        pd.DataFrame
+            PyArrow-backed DataFrame of EIA-923 fuel receipts for ``year``.
+            Columns include:
+
+            -   'average_heat_content' (float), heat content of the fuel in
+                millions of Btus per physical unit to the nearest 0.01.
+            -   'coalmine_county' (str), Mine Location. County, listed by
+                County FIPS code or 'IMP' for imported.
+            -   'coalmine_msha_id' (str), Mine Safety and Health Administration
+                Identification Number.
+            -   'coalmine_state' (str), Two-character state abbreviation.
+            -   'coalmine_type' (str), Type of mine (e.g., 'S' == Surface).
+            -   'energy_source' (str), Fuel code associated with fuel receipt.
+                Two or three character alphanumeric (e.g., ANT == Anthracite).
+            -   'fuel_group' (str), Coal, Natural Gas, Petroleum, Petroleum Coke
+            -   'month' (int), Numeric month (e.g., 'January' == 1).
+            -   'plant_id' (str), Plant ID.
+            -   'plant_name' (str), Plant name.
+            -   'plant_state' (str), Two-character state abbreviation.
+            -   'quantity' (int), Consumption of fuel type in physical units.
+            -   'year' (int), EIA schedule year (e.g., 2023).
+        """
+        df = self._stage_eia923_table(
+            year=year,
+            cache_stem="eia923_fuel_receipts",
+            sheet_name="Page 5 Fuel Receipts and Costs",
+            skiprows=4,
+            usecols="A:E,H:M,P:Q",
+            excel_dtypes={
+                "Plant Id": str,
+                "Plant ID": str,
+                "Coalmine MSHA ID": str,
+                "Coalmine County": str,
+            },
+            postprocess=self._postprocess_fuel_receipts,
+            force_reprocess=force_reprocess
+        )
+        if fuel_groups is not None and "fuel_group" in df.columns:
+            df = df[df["fuel_group"].isin(fuel_groups)].copy()
+
+        return df
+
+    def load_eia923_generation_and_fuel(self,
+                                        year: int,
+                                        force_reprocess: bool = False,
+                                        ) -> pd.DataFrame:
+        """Load EIA-923 Page 1 (Generation and Fuel Data) for ``year``.
+
+        Checks ``self.staged_dir`` for a cached Zstd Parquet file first.
+        If absent (or ``force_reprocess=True``), ensures the raw EIA-923
+        workbook is downloaded, reads and cleans Page 1, converts to PyArrow
+        dtypes, and stages the result as Parquet.
+
+        Parameters
+        ----------
+        year : int
+            Four-digit Form EIA-923 generation year.
+        force_reprocess : bool, optional
+            If True, re-read the Excel source and overwrite the staged Parquet
+            file. By default False.
+
+        Returns
+        -------
+        pd.DataFrame
+            PyArrow-backed DataFrame of EIA-923 generation and fuel data for
+            ``year``.
+
+        Notes
+        -----
+        Several numeric columns are stored as strings (e.g., mmbtuper_unit,
+        tot_mmbtu, elec_mmbtu, netgen).
+        """
+        return self._stage_eia923_table(
+            year=year,
+            cache_stem="eia923_generation_and_fuel",
+            sheet_name="Page 1 Generation and Fuel Data",
+            skiprows=5,
+            excel_dtypes={
+                "Plant Id": str,
+                "Plant ID": str,
+                "YEAR": str,
+                "NAICS Code": str,
+            },
+            postprocess=self._postprocess_generation_and_fuel,
+            force_reprocess=force_reprocess
+        )
+
+    def load_eia923_sched8_aec(self,
+                               year: int,
+                               force_reprocess: bool = False,
+                               ) -> pd.DataFrame:
+        """Load EIA-923 Schedule 8 Page 8C (Air Emissions Control Info) for
+        ``year``.
+
+        Checks ``self.staged_dir`` for a cached Zstd Parquet file first.
+        If absent or ``force_reprocess=True``, reads the Schedule 8 workbook
+        from ``f923_<year>``, normalizes identifiers, converts to PyArrow
+        dtypes, and stages the result as Parquet.
+
+        Parameters
+        ----------
+        year : int
+            Four-digit Form EIA-923 year.
+        force_reprocess : bool, optional
+            If True, re-read the Excel workbook and overwrite the staged Parquet
+            file. By default False.
+
+        Returns
+        -------
+        pd.DataFrame
+            PyArrow-backed DataFrame of Schedule 8 Page 8C air emissions control
+            data for ``year``.
+        """
+        return self._stage_eia923_table(
+            year=year,
+            cache_stem="eia923_sched8_aec",
+            sheet_name="8C Air Emissions Control Info",
+            skiprows=4,
+            file_pattern_match=("Schedule_8", "xlsx"),
+            excel_dtypes={
+                "Plant Id": str,
+                "Plant ID": str,
+                "YEAR": str,
+                "NAICS Code": str,
+            },
+            postprocess=self._postprocess_sched8_aec,
+            force_reprocess=force_reprocess,
+        )
+
     def load_eia930_dataset(self, dataset_type: str) -> pd.DataFrame:
         """
         Unified loader for EIA-930 datasets ('net_gen', 'interchange',
@@ -761,47 +1316,88 @@ class DataManager:
             # avoid redundant work
             logging.info(f"Requesting {dataset_type} from bulk zip...")
             df = self._read_bulk_zip_to_tidy(dataset_type, yr)
-
-            # Save to respective parquet caches
-            self._save_staged_parquet(df, parquet_filename)
+            df = self._save_staged_parquet(df, parquet_filename)
             return df
         else:
             logging.info(f"Requesting {dataset_type} from bulk API...")
             # API ingestion fetches per dataset
             df = self._read_bulk_api_dataset(dataset_type, yr)
-            self._save_staged_parquet(df, parquet_filename)
+            df = self._save_staged_parquet(df, parquet_filename)
             return df
 
-    def _save_staged_parquet(self, df: pd.DataFrame, filename: str) -> None:
-        """Helper to safely convert and write Zstd-compressed Parquet."""
-        parquet_path = Path(self.staged_dir) / filename
+    def load_eia7a_public_coal(self, year):
+        """Read public coal Excel workbook from EIA.
 
-        # Ensure PyArrow compatible types before writing
-        df = self._safe_convert_to_pyarrow(df)
-        df.to_parquet(parquet_path, engine="pyarrow", compression="zstd", index=False)
+        Parameters
+        ----------
+        year : int
+            Data year for public coal inventory.
+            Will download the workbook for this year, if not already done so.
 
-    def _read_bulk_zip_to_tidy(self, dataset_type : str, target_year : int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-        """Parse EBA.zip and convert raw JSON lines directly into a tidy
-        data frame for a given target year."""
-        zip_folder = self.get_eia930_dir()
-        zip_path = zip_folder / self.EIA_BULK_ZIP
-        df = read_bulk_zip(
-            zip_path, self.config.bypass_bulk_vintage, dataset_type
-        )
+        Returns
+        -------
+        pandas.DataFrame
+            Columns include:
 
-        return self.rows_to_tidy(df, dataset_type, target_year)
+            - 'year', same as parameter, year (e.g., 2020)
+            - 'msha_id', mine safety and health admin ID (int)
+            - 'mine_name', mine name (e.g., John Poe Mine)
+            - 'mine_state', U.S. state name (e.g. Alabama)
+            - 'mine_county', U.S. county name (e.g., De Kalb)
+            - 'mine_status', status code (e.g., Active, Temporarily closed)
+            - 'mine_type', mine type (e.g., Surface)
+            - 'company_type', company type (e.g., Independent Producer Operator)
+            - 'operation_type', operation type (e.g., Mine only, Preparation Plant)
+            - 'operating_company', name of company (e.g., Blue Diamond Coal Co)
+            - 'operating_company_address', street, state, zip address
+            - 'union_code', name of union (e.g., Western Energy Workers)
+            - 'coal_supply_region', coal region (e.g., Powder River Basin)
+            - 'production_short_tons', coal production (int)
+            - 'average_employees', average number of employees (int)
+            - 'labor_hours', labor hours (int)
 
-    def _read_bulk_api_dataset(self, dataset_type: str, yr: int) -> pd.DataFrame:
-        """Queries the EIA API for a specific dataset, parses rows, and returns a tidy DataFrame."""
-        rows = read_bulk_api(self.config.eia_api_key, yr, dataset_type)
-        if dataset_type == 'net_gen':
-            return self.rows_to_tidy(rows, 'net_gen', yr)
-        elif dataset_type == 'demand':
-            return self.rows_to_tidy(rows, 'demand', yr)
-        elif dataset_type == 'interchange':
-            return self.rows_to_tidy(rows, 'interchange', yr)
+        Notes
+        -----
+        Includes [Iss230](https://github.com/NETL-RIC/ElectricityLCI/issues/230)
+        solution contributed by [Artur Donaldson](https://github.com/artur-donaldson-ocl).
+        """
+        expected_7a_folder = self.get_eia7a_dir(year)
+        if not expected_7a_folder.exists():
+            logging.info("Downloading EIA public coal Excel workbook")
+            self.download_eia7a_data(year)
+
+        eia7a_path = self.find_file_in_folder(
+            folder_path=expected_7a_folder,
+            file_pattern_match=['coalpublic'],
+            return_name=False)
+        if eia7a_path is None:
+            # TODO: add more info this error message.
+            raise FileExistsError(
+                f"Failed to find coalpublic{year} Excel document!"
+            )
+
+        # Auto-detect Excel format: EIA publishes some years as SpreadsheetML
+        # (XML) with a .xls extension, which xlrd>=2 and openpyxl both reject.
+        # See https://github.com/USEPA/ElectricityLCI/issues/230
+        with open(eia7a_path, 'rb') as f:
+            magic = f.read(6)
+        if magic[:2] == b'\xd0\xcf':
+            engine = 'xlrd'
+        elif magic[:4] == b'PK\x03\x04':
+            engine = 'openpyxl'
         else:
-            raise ValueError(f"Unknown EIA-930 dataset type: {dataset_type}")
+            eia7a_df = read_spreadsheet_ml(eia7a_path, 'Hist_Coal_Prod', skiprows=3)
+            eia7a_df = self._clean_df_column_names(eia7a_df)
+            return eia7a_df
+        eia7a_df = pd.read_excel(
+            eia7a_path,
+            sheet_name='Hist_Coal_Prod',
+            skiprows=3,
+            engine=engine
+        )
+        eia7a_df = self._clean_df_column_names(eia7a_df)
+
+        return eia7a_df
 
     def load_eia930_ref_data(self):
         """Read the EIA 930 Reference Table workbook."""
@@ -832,14 +1428,13 @@ class DataManager:
         Electricity Baseline in favor of a single consistent Canadian
         electricity generation dataset.
         """
-        # Use the Canadian Energy Futures URL
+        # Use the Canadian Energy Futures URL to pull the CSV file name.
         data_path = Path(self.energyfutures_url)
         out_dir = self.get_energyfutures_dir()
         file_path = out_dir / data_path.name
         out_dir.mkdir(parents=True, exist_ok=True)
 
         if not file_path.is_file():
-            out_dir.mkdir(parents=True, exist_ok=True)
             download(self.energyfutures_url, file_path)
 
         if file_path.is_file():
@@ -981,6 +1576,49 @@ class DataManager:
         target_path.write_bytes(response.content)
         return target_path
 
+    def download_eia7a_data(self, year):
+        """Download public coal Excel workbook from EIA.
+
+        Example site for 2020 public coal spreadsheet:
+        https://www.eia.gov/coal/data/public/xls/coalpublic2020.xls
+
+        Parameters
+        ----------
+        year : int
+            Year associated with public coal Excel workbook (e.g., 2016).
+
+        Notes
+        -----
+        Some years are provided in XML format and require re-saving to work with
+        the remainder of the code. If you run into troubles with the download,
+        see https://github.com/NETL-RIC/ElectricityLCI/issues/230 for a solution.
+
+        Includes [PR341](https://github.com/NETL-RIC/ElectricityLCI/pull/341)
+        contributed by [arpitjain099](https://github.com/arpitjain099) (Oct. 2026).
+
+        Replaces coal_upstream.eia_7a_download.
+        """
+        eia7a_base_url = 'http://www.eia.gov/coal/data/public/xls/'
+        name = ('coalpublic{}.xls'.format(year) if year <= 2022 else
+                'coalpublic{}.xlsx'.format(year))
+        url = eia7a_base_url + name
+
+        try:
+            logging.info('Downloading EIA 7-A data...')
+            eia_7a_file = requests.get(url)
+            # Without this, an error page from EIA is saved as the workbook
+            # and the failure only shows up later as an unreadable Excel file.
+            eia_7a_file.raise_for_status()
+            save_path = self.get_eia7a_dir(year)
+            save_path.mkdir(parents=True, exist_ok=True)
+            file_path = save_path / name
+            file_path.write_bytes(eia_7a_file.content)
+        except Exception as e:
+            logging.warning(
+                'Error downloading eia-7a (%s): try manually downloading '
+                'from %s' % (e, url)
+            )
+
     def download_eia860_data(self, year):
         """
         Download and unzip one year of EIA 860 annual data to a subfolder
@@ -1004,6 +1642,31 @@ class DataManager:
             download_unzip(current_url, save_path)
         except ValueError:
             self.logger.info("Attempting archive URL for EIA860 workbook")
+            download_unzip(archive_url, save_path)
+
+    def download_eia923_data(self, year):
+        """Download and unzip one year of EIA 923 annual data to a subfolder
+        of the data directory.
+
+        Parameters
+        ----------
+        year : int or str
+            The year of data to download and save
+        save_path : path or str
+            A folder where the zip file contents should be extracted
+
+        Notes
+        -----
+        Source: eia923_generation.eia923_download
+        """
+        current_url = EIA923_BASE_URL + "xls/f923_{}.zip".format(year)
+        archive_url = EIA923_BASE_URL + "archive/xls/f923_{}.zip".format(year)
+
+        # Try download using the current URL format; fallback to archive URL.
+        save_path = self.get_eia923_dir(year)
+        try:
+            download_unzip(current_url, save_path)
+        except ValueError:
             download_unzip(archive_url, save_path)
 
     # ==========================================
@@ -1174,7 +1837,8 @@ class DataManager:
         This is a duplicate method of :func:`read_ba_codes` in utils.py.
         """
         # Take advantage of staged parquet
-        parquet_path = self.staged_dir / "eia930_reference_table.parquet"
+        parquet_name = "eia930_reference_table.parquet"
+        parquet_path = self.staged_dir / parquet_name
 
         if not force_reprocess and parquet_path.is_file():
             self.logger.info(
@@ -1281,7 +1945,7 @@ class DataManager:
         df['FERC_Region_Abbr'] = df['FERC_Region'].map(FERC_ABBR)
 
         # Save to staged parquet
-        df.to_parquet(parquet_path, engine="pyarrow", compression="zstd")
+        df = self._save_staged_parquet(df, parquet_name)
         self.logger.info(
             "Successfully processed and staged EIA-930 reference table to "
             "Parquet."
@@ -1331,8 +1995,8 @@ class DataManager:
         import_impacts.py.
         """
         # Take advantage of staged parquet files
-        parquet_filename = f"energyfutures_generation_{self.config.energyfutures_year}.parquet"
-        parquet_path = self.staged_dir / parquet_filename
+        parquet_name = f"energyfutures_generation_{self.config.energyfutures_year}.parquet"
+        parquet_path = self.staged_dir / parquet_name
 
         if not force_reprocess and parquet_path.is_file():
             self.logger.info(f"Loading staged Energy Futures generation data for year {self.config.energyfutures_year} from Parquet...")
@@ -1430,7 +2094,7 @@ class DataManager:
         df = df.dropna(subset=["Code"])
 
         # Save cleaned results to parquet
-        df.to_parquet(parquet_path, engine="pyarrow", compression="zstd")
+        df = self._save_staged_parquet(df, parquet_name)
         self.logger.info(
             "Successfully processed and staged Energy Futures year "
             f"{self.config.energyfutures_year} to Parquet."
@@ -1443,15 +2107,51 @@ class DataManager:
 # MAIN
 ##############################################################################
 if __name__ == '__main__':
+    from electricitylci.config import Config
+    from electricitylci.data import DataManager
+
     config = Config.from_yaml("tyler")
     data = DataManager(config)
-    data.config.get_logger()
+    root_logger = data.config.get_logger()
 
-    # Test bulk zip reader.
+    # EIA 7A. Public coal data.
+    df = data.load_eia7a_public_coal(2021)
+    df = data.load_eia7a_public_coal(2023)
+
+    # EIA 860. Various sheets.
+    ba_cols = [
+        'plant_id', 'state', 'nerc_region',
+        'balancing_authority_code', 'balancing_authority_name'
+    ]
+    df = data.load_eia860_sheet('plant', 2023, columns=ba_cols)
+    df = data.load_eia860_sheet('enviro_assoc_nox', 2023)
+    df = data.load_eia860_sheet('enviro_assoc_so2', 2023)
+    df = data.load_eia860_sheet('generator_operable', 2023)
+    df = data.load_eia860_sheet('enviro_equip_boiler_design', 2023)
+
+    # EIA 923. Fuel receipts, generation and fuel, boiler fuel, and AEC
+    df = data.load_eia923_fuel_receipts(2023, fuel_groups=['Coal'])
+    df = data.load_eia923_generation_and_fuel(2023)
+    df = data.load_eia923_boiler_fuel(2023)
+    df = data.load_eia923_sched8_aec(2023)
+
+    # EIA 930. Test bulk zip reader.
     data.config.use_eia_bulk_zip = True
     data.config.bypass_bulk_vintage = True
     df = data.load_eia930_dataset("net_gen")
 
-    # Test EIA API
+    # EIA 930. Test EIA API.
     data.config.use_eia_bulk_zip = False
     df = data.load_eia930_dataset("net_gen")
+    df = data.load_eia930_dataset("interchange")
+    df = data.load_eia930_dataset("demand")
+
+    # EIA 930. Balancing Authority Reference Table.
+    df = data.preprocess_eia930_ref_data()
+
+    # CER-REC. EnergyFutures Canadian BA generation data.
+    df = data.preprocess_energyfutures_data()
+
+    # Local dataset: EIA-to-NETL basin data frame map.
+    data.eia_to_netl_basins
+    data.coal_basins_to_state
