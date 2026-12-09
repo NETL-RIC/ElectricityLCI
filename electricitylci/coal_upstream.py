@@ -16,7 +16,6 @@ import requests
 from ast import literal_eval
 from electricitylci.globals import paths
 from electricitylci.globals import data_dir
-from electricitylci.globals import GH_URL
 from electricitylci.globals import STATE_ABBREV
 from electricitylci.globals import COAL_BASIN_CODES
 from electricitylci.globals import COAL_TYPE_CODES
@@ -29,6 +28,7 @@ from electricitylci.model_config import model_specs
 import electricitylci.PhysicalQuantities as pq
 from electricitylci.utils import download_edx
 from electricitylci.utils import find_file_in_folder
+from electricitylci.utils import read_spreadsheet_ml
 from electricitylci.generation import add_temporal_correlation_score
 
 
@@ -402,20 +402,28 @@ def eia_7a_download(year, save_path):
     Some years are provided in XML format and require re-saving to work with
     the remainder of the code. If you run into troubles with the download,
     see https://github.com/NETL-RIC/ElectricityLCI/issues/230 for a solution.
+
+    Includes [PR341](https://github.com/NETL-RIC/ElectricityLCI/pull/341)
+    contributed by [arpitjain099](https://github.com/arpitjain099) (Oct. 2026).
     """
     eia7a_base_url = 'http://www.eia.gov/coal/data/public/xls/'
     name = ('coalpublic{}.xls'.format(year) if year <= 2022 else
             'coalpublic{}.xlsx'.format(year))
     url = eia7a_base_url + name
     try:
-        os.makedirs(save_path)
         logging.info('Downloading EIA 7-A data...')
         eia_7a_file = requests.get(url)
+        # Without this, an error page from EIA is saved as the workbook and the
+        # failure only shows up later as an unreadable Excel file.
+        eia_7a_file.raise_for_status()
+        os.makedirs(save_path, exist_ok=True)
         file_path = os.path.join(save_path, name)
-        open(file_path, 'wb').write(eia_7a_file.content)
-    except:
-        logging.info(
-            'Error downloading eia-7a: try manually downloading from %s' % url)
+        with open(file_path, 'wb') as f:
+            f.write(eia_7a_file.content)
+    except Exception as e:
+        logging.warning(
+            'Error downloading eia-7a (%s): try manually downloading from %s'
+            % (e, url))
 
 
 def fix_coal_mining_lci(df):
@@ -838,12 +846,17 @@ def generate_upstream_coal_map(year):
         Description' (e.g., borough, city, town, County)
     """
     # Filter EIA 923 receipts for coal data.
+    # NOTE: replaced by DataManager.load_eia923_fuel_receipts.
+    # Includes: 'coalmine_msha_id'
     eia_fuel_receipts_df = read_eia923_fuel_receipts(year)
     coal_criteria = eia_fuel_receipts_df['fuel_group']=='Coal'
     eia_fuel_receipts_df = eia_fuel_receipts_df.loc[coal_criteria, :]
 
     # Add EIA coal supply regions from public coal data
+    # NOTE: replaced with DataManager.load_eia7a_public_coal.
+    # Includes 'msha_id'
     eia7a_df = read_eia7a_public_coal(year)
+
     eia_fuel_receipts_df = eia_fuel_receipts_df.merge(
         eia7a_df[['msha_id', 'coal_supply_region']],
         how='left',
@@ -873,13 +886,16 @@ def generate_upstream_coal_map(year):
     )["production_short_tons"].count()
 
     # Remove region or coal type specifiers from state names.
+    # For example, Pennsylvania mine state is divided between Anthracite
+    # and Bituminous, Kentucky is divided between East and West, and West
+    # Virginia is divided between Northern and Southern.
     # NOTE: There are six entries with state called 'Refuse Recovery'
     #       that are 'Refuse' mines in VA, PA, WV, and CO.
     county_basin["mine_state"] = county_basin["mine_state"].str.replace(
         r" \(.*\)", "", regex=True
     )
 
-    # Map state names to their abbreviations.
+    # Map state names to their abbreviations (from globals.py)
     #   Note that only 'Refuse Recovery' is unmatched
     county_basin["mine_state_abv"] = county_basin[
         "mine_state"].str.lower().map(STATE_ABBREV).str.upper()
@@ -889,6 +905,8 @@ def generate_upstream_coal_map(year):
 
     # Read U.S. county FIPS codes and make them strings.
     #   Note that gu name is the county name, which is also made lowercase
+    #   TODO: this CSV is static and very old; can it be pulled from public
+    #         data source?
     fips_codes = pd.read_csv(os.path.join(data_dir, "fips_codes.csv"))
     fips_codes = _clean_columns(fips_codes)
     fips_codes["gu_name"] = fips_codes["gu_name"].str.lower()
@@ -943,6 +961,8 @@ def generate_upstream_coal_map(year):
     )
 
     # Read in EIA-to-NETL basin mapping and merge with EIA fuel receipts.
+    # NOTE: this CSV is just nine data pairs.
+    # NOTE: replaced by DataManager.eia_to_netl_basins property.
     eia_netl_basin = pd.read_csv(
         os.path.join(data_dir, "eia_to_netl_basin.csv")
     )
@@ -955,6 +975,7 @@ def generate_upstream_coal_map(year):
     # STEP 2: match basins at the state level
     # Read in U.S. state to EIA basin mapping to the "na" receipts.
     #   Note there are potentially two basin names for each coal plant.
+    # NOTE: replaced by DataManager.coal_basins_to_state property.
     state_region_map = pd.read_csv(
         os.path.join(data_dir, 'coal_state_to_basin.csv')
     )
@@ -1036,7 +1057,8 @@ def generate_upstream_coal_map(year):
     eia_fuel_receipts_good.drop_duplicates(inplace=True)
 
     # Map to NETL coal types --- these should match the coal type found in
-    # the coal source code.
+    # the coal source code
+    # NOTE: coal types codes are defined in globals.py.
     eia_fuel_receipts_good["coal_type"] = eia_fuel_receipts_good[
         "energy_source"].map(COAL_TYPE_CODES)
 
@@ -1632,6 +1654,10 @@ def read_eia7a_public_coal(year):
         - 'average_employees', average number of employees (int)
         - 'labor_hours', labor hours (int)
 
+    Notes
+    -----
+    Includes [Iss230](https://github.com/NETL-RIC/ElectricityLCI/issues/230)
+    solution contributed by [Artur Donaldson](https://github.com/artur-donaldson-ocl).
     """
     expected_7a_folder = os.path.join(paths.local_path, 'f7a_{}'.format(year))
     if not os.path.exists(expected_7a_folder):
@@ -1642,27 +1668,30 @@ def read_eia7a_public_coal(year):
         folder_path=expected_7a_folder,
         file_pattern_match=['coalpublic'],
         return_name=False)
-    # If you're here, then see the following for hotfix:
-    # https://github.com/NETL-RIC/ElectricityLCI/issues/230
-    try:
-        eia7a_df = pd.read_excel(
-            eia7a_path,
-            sheet_name='Hist_Coal_Prod',
-            skiprows=3
-        )
-    except ValueError:
-        raise ValueError(
-            f'Error reading {eia7a_path}. '
-            f'Please see {GH_URL}/issues/230 for a solution'
-        )
+    # Auto-detect Excel format: EIA publishes some years as SpreadsheetML
+    # (XML) with a .xls extension, which xlrd>=2 and openpyxl both reject.
+    # See https://github.com/USEPA/ElectricityLCI/issues/230
+    with open(eia7a_path, 'rb') as f:
+        magic = f.read(6)
+    if magic[:2] == b'\xd0\xcf':
+        engine = 'xlrd'
+    elif magic[:4] == b'PK\x03\x04':
+        engine = 'openpyxl'
+    else:
+        eia7a_df = read_spreadsheet_ml(eia7a_path, 'Hist_Coal_Prod', skiprows=3)
+        eia7a_df = _clean_columns(eia7a_df)
+        return eia7a_df
+    eia7a_df = pd.read_excel(
+        eia7a_path,
+        sheet_name='Hist_Coal_Prod',
+        skiprows=3,
+        engine=engine
+    )
     eia7a_df = _clean_columns(eia7a_df)
 
     return eia7a_df
 
 
-# TODO: consider moving this to eia923_generation.py, which handles
-#   EIA Form 923 data management; also consider a secondary parameter for
-#   energy-source filtering, which includes coal, natural gas, and petroleum
 def read_eia923_fuel_receipts(year):
     """Return data frame of EIA 923 fuel receipts.
 
@@ -1697,6 +1726,10 @@ def read_eia923_fuel_receipts(year):
     -----
     The EIA923 Schedules 2, 3, 4, 5, M, 12, includes on Page 5, 'Fuel Receipts
     and Costs,' the primary and secondary transportation modes.
+
+    TODO: consider moving this to eia923_generation.py, which handles
+    EIA Form 923 data management; also consider a secondary parameter for
+    energy-source filtering, which includes coal, natural gas, and petroleum
     """
     expected_923_folder = os.path.join(paths.local_path, 'f923_{}'.format(year))
 

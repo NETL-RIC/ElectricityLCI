@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 
 import requests
@@ -35,9 +36,10 @@ from electricitylci.globals import COAL_BASIN_CODES
 __doc__ = """Small utility functions for use throughout the repository.
 
 Last updated:
-    2026-11-24
+    2026-12-08
 
 Changelog:
+    -   [26.12.08]: Incorporate read_spreadsheet_ml fix (Iss230)
     -   [26.11.24]: New BA abbr list getter
     -   [26.11.18]: Fix the return in a finally block
     -   [26.03.26]: Fix long subfolder paths in archive background data
@@ -88,6 +90,7 @@ __all__ = [
     "read_from_api",
     "read_json",
     "read_log_file",
+    "read_spreadsheet_ml",
     "rollover_logger",
     "set_dir",
     "write_csv_to_output",
@@ -1176,7 +1179,7 @@ def find_file_in_folder(folder_path, file_pattern_match, return_name=True):
     >>> import os
     >>> from electricitylci.globals import paths
     >>> my_dir = os.path.join(paths.local_folder, 'f923_2016')
-    >>> find_file_in_folder(my_dir, ['2_3_4_5', 'csv'])
+    >>> find_file_in_folder(my_dir, ['2_3_4_5', 'csv'], True)
     (
       '~/electricitylci/f923_2016/                                 \
        EIA923_Schedules_2_3_4_5_M_12_2016_Final_Revision_page_1.csv',
@@ -2126,6 +2129,78 @@ def read_log_file(idx=1):
         pass
 
     return df
+
+
+def read_spreadsheet_ml(path, sheet_name, skiprows=0):
+    """Parse Excel 2003 XML Spreadsheet (SpreadsheetML) format.
+
+    EIA distributes some workbooks with a .xls extension that are actually
+    SpreadsheetML (XML), which xlrd >= 2.0 and openpyxl both reject.
+
+    Parameters
+    ----------
+    path : str, Path
+        The file path to the XML spreadsheet file (e.g., coalpublic2021.xls)
+    sheet_name : str
+        The workbook's sheet name (e.g., 'Hist_Coal_Prod')
+    skip_rows : int, optional
+        The number of rows to skip in the worksheet before reading data.
+        Defaults to 0.
+
+    Returns
+    -------
+    pandas.DataFrame
+
+    Notes
+    -----
+    The [Iss230](https://github.com/NETL-RIC/ElectricityLCI/issues/230)
+    solution contributed by [Artur Donaldson](https://github.com/artur-donaldson-ocl).
+    """
+    SS = 'urn:schemas-microsoft-com:office:spreadsheet'
+    tree = ET.parse(path)
+    root = tree.getroot()
+    target_ws = None
+    for ws in root.iter(f'{{{SS}}}Worksheet'):
+        if ws.get(f'{{{SS}}}Name') == sheet_name:
+            target_ws = ws
+            break
+    if target_ws is None:
+        raise ValueError(f"Sheet '{sheet_name}' not found in {path}")
+    table = target_ws.find(f'{{{SS}}}Table')
+    if table is None:
+        return pd.DataFrame()
+    raw_rows = []
+    for row_el in table.findall(f'{{{SS}}}Row'):
+        cells = []
+        col_pos = 0
+        for cell_el in row_el.findall(f'{{{SS}}}Cell'):
+            idx = cell_el.get(f'{{{SS}}}Index')
+            if idx is not None:
+                while len(cells) < int(idx) - 1:
+                    cells.append(None)
+                col_pos = int(idx) - 1
+            data_el = cell_el.find(f'{{{SS}}}Data')
+            if data_el is not None:
+                dtype = data_el.get(f'{{{SS}}}Type', 'String')
+                text = data_el.text
+                if dtype == 'Number' and text is not None:
+                    try:
+                        val = int(text) if '.' not in text else float(text)
+                    except ValueError:
+                        val = text
+                else:
+                    val = text
+                cells.append(val)
+            else:
+                cells.append(None)
+            col_pos += 1
+        raw_rows.append(cells)
+    raw_rows = raw_rows[skiprows:]
+    if not raw_rows:
+        return pd.DataFrame()
+    max_cols = max(len(r) for r in raw_rows)
+    raw_rows = [r + [None] * (max_cols - len(r)) for r in raw_rows]
+    return pd.DataFrame(raw_rows[1:], columns=raw_rows[0])
 
 
 def rollover_logger(logger):
