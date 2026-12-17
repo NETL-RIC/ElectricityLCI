@@ -20,7 +20,7 @@ __doc__ = """Define paths, variables, and functions used across several
 modules.
 
 Last updated:
-    2026-12-08
+    2026-12-16
 """
 
 
@@ -45,13 +45,13 @@ output_dir = os.path.join(str(paths.local_path), 'output')
 data_dir = os.path.join(modulepath,  'data')
 '''str : The ElectricityLCI Python package's data folder.'''
 
-elci_version = "0.0.0"
+ELCI_VERSION = "0.0.0"
 '''str : The ElectricityLCI Python package version.'''
 try:
     # HOTFIX: remove dependency on setuptools and its deprecated pkg_resources
-    elci_version = version("ElectricityLCI")
+    ELCI_VERSION = version("ElectricityLCI")
 except:
-    elci_version = "3.0.0"
+    ELCI_VERSION = "4.0.0-dev"
 
 # ref Table 1.1 NERC report
 electricity_flow_name_generation_and_distribution = (
@@ -99,6 +99,36 @@ COAL_BASIN_CODES = {
 }
 '''dict : A map between NETL coal basin names and their abbreviations.'''
 
+COAL_TRANSPORT_DICT = {
+    'Avg Barge Ton*Miles': 'Barge',     # 2020 transport names
+    'Avg Lake Vessel Ton*Miles': 'Lake Vessel',
+    'Avg Ocean Vessel Ton*Miles': 'Ocean Vessel',
+    'Avg Railroad Ton*Miles': 'Railroad',
+    'Avg Truck Ton*Miles': 'Truck',
+    'Conveyor Belt': 'Belt',            # 2023 transport names
+    'Train': 'Railroad',
+}
+'''dict : A map from coal model transport columns to their short names.'''
+
+COAL_TRANSPORT_MODES = (
+    "Belt",
+    "Truck",
+    "Barge",
+    "Ocean Vessel",
+    "Railroad",
+    "Lake Vessel",
+)
+'''tuple : Coal model transport modes. Note Train is mapped to Railroad.'''
+
+COAL_TRANSPORT_WORKSHEETS: tuple[str, ...] = (
+    "Conveyor Belt",
+    "Truck",
+    "Barge",
+    "Ocean Vessel",
+    "Train",
+)
+'''tuple : Excel worksheet names for the 2023 coal transport workbook.'''
+
 COAL_TYPE_CODES = {
     'BIT': 'B',
     'LIG': 'L',
@@ -115,6 +145,13 @@ COAL_MINE_CODES = {
     'Processing': 'P',
 }
 '''dict : A map between coal mine type and their abbreviation.'''
+
+EDX_2023_TRANSPORT_PACKAGE = "fc1e9337-d762-4688-8415-9abf4528c428"
+'''str : NETL EDX package key for 2023 coal model transport data.'''
+EDX_2023_TRANSPORT_RESOURCE = "d4ecb3b0-cc71-422c-9421-fd78988d2738"
+'''str : NETL EDX resource key for 2023 coal model transport data.'''
+DEFAULT_2023_TRANSPORT_XLSX = "Transportation_Inventories_02262025.xlsx"
+'''str : The 2023 coal model transport data workbook filename.'''
 
 # Grouping of Reported fuel codes to EPA categories
 FUEL_CAT_CODES = {
