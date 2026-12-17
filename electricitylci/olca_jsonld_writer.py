@@ -32,7 +32,7 @@ from electricitylci.globals import G2G_LCI_METHOD
 from electricitylci.globals import GH_URL
 from electricitylci.globals import US_STATES
 from electricitylci.globals import paths
-from electricitylci.globals import elci_version as VERSION
+from electricitylci.globals import ELCI_VERSION as VERSION
 from electricitylci.utils import check_output_dir
 from electricitylci.utils import read_ba_codes
 
@@ -59,6 +59,7 @@ References:
 
 Changelog (since v2.0):
 
+    -   [16.12.17] New olca_unit method and minor fixes.
     -   [26.03.27] Skip existing product systems.
     -   [26.03.19] Fix location name and code finder & set IMP to GLO.
     -   [26.03.19] Add LCI_Method description correction to clean_json.
@@ -69,7 +70,7 @@ Changelog (since v2.0):
     -   [25.06.11] New method for updating product system description text.
 
 Last edited:
-    2026-03-27
+    2026-12-17
 """
 __all__ = [
     "add_to_product_system_description",
@@ -77,6 +78,7 @@ __all__ = [
     "build_residual_processes",
     "check_exchanges",
     "clean_json",
+    "olca_unit",
     "write",
 ]
 
@@ -520,6 +522,15 @@ def clean_json(file_path):
         _save_to_json(file_path, data)
 
 
+def olca_unit(unit_name: str) -> dict[str, str]:
+    """Create an openLCA-schema Unit dictionary."""
+    return {
+        "internalId": "",
+        "@type": "Unit",
+        "name": unit_name,
+    }
+
+
 def write(processes, file_path, to_save=True):
     """Write a process dictionary as a olca-schema zip file to the given path.
 
@@ -827,8 +838,7 @@ def _check_source_year(s_year):
             logging.warning(
                 "Source year out of range! Default to current year.")
             r_year = _current_year()
-    finally:
-        return r_year
+    return r_year
 
 
 def _current_time():
@@ -1157,10 +1167,10 @@ def _find_location_code_name(loc):
 
     # Correct for U.S. states
     if loc in US_STATES.keys():
-        logging.info("Found U.S. state abbreviation")
+        logging.debug("Found U.S. state abbreviation")
         loc = "US-%s" % loc
     elif loc in US_STATES.values():
-        logging.info("Found U.S. state name")
+        logging.debug("Found U.S. state name")
         loc = "United States of America, %s" % loc
 
     mask = (ba == loc)
@@ -1175,7 +1185,7 @@ def _find_location_code_name(loc):
 
     # Check to see if the location code is a BA, EIA, or FERC region
     if len(match_cols) == 0:
-        logging.info("Failed first attempt find location for '%s'" % loc)
+        logging.debug("Failed first attempt find location for '%s'" % loc)
 
         # Check upstream coal basins locations [26.03.05; TWD]
         coal_dict = COAL_BASIN_CODES
@@ -1187,25 +1197,25 @@ def _find_location_code_name(loc):
         rev_dict = {x.name: x.code for x in olca_locs}
 
         if loc in coal_dict.keys():
-            logging.info("Found name in coal basin locations")
+            logging.debug("Found name in coal basin locations")
             code = coal_dict[loc]
             name = loc
         elif loc in coal_rev.keys():
-            logging.info("Found code in coal basin locations")
+            logging.debug("Found code in coal basin locations")
             code = loc
             name = coal_rev[loc]
         elif loc in olca_dict.keys():
-            logging.info("Found code in openLCA locations")
+            logging.debug("Found code in openLCA locations")
             code = loc
             name = olca_dict[loc]
         elif loc in rev_dict.keys():
-            logging.info("Found name in openLCA locations")
+            logging.debug("Found name in openLCA locations")
             code = rev_dict[loc]
             name = loc
 
         # HOTFIX: use global for coal import process [26.03.19;TWD]
         if name == 'Import' or code == 'IMP':
-            logging.info("Setting import location to Global (GLO)")
+            logging.debug("Setting import location to Global (GLO)")
             name = "Global"
             code = "GLO"
     else:
