@@ -12,7 +12,7 @@ import os
 import pandas as pd
 
 import electricitylci.model_config as config
-from electricitylci.globals import elci_version
+from electricitylci.globals import ELCI_VERSION
 from electricitylci.globals import output_dir
 from electricitylci.utils import fill_default_provider_uuids
 
@@ -24,9 +24,9 @@ __doc__ = """This module contains the main API functions to be used by the
 end user.
 
 Last updated:
-    2026-03-27
+    2026-12-16
 """
-__version__ = elci_version
+__version__ = ELCI_VERSION
 __all__ = [
     "basic_setup",
 ]
@@ -853,7 +853,7 @@ def run_post_processes(json_path=None):
 
     # HOTFIX: clean JSON after residual mix processes [260107; TWD]
     add_residual_mixes(json_path)  # skipped if not configured
-    clean_json(json_path)
+    clean_json(json_path, config.model_specs.use_ilcd)
     build_product_systems(
         file_path=json_path,
         elci_config=config.model_specs.model_name,
