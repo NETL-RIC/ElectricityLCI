@@ -15,6 +15,7 @@ from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field, model_validator, ConfigDict
 import yaml
 
+from electricitylci.globals import output_dir
 from electricitylci.globals import COAL_MODEL_YEARS
 from electricitylci.globals import ENERGY_FUTURE_YEARS
 from electricitylci.globals import RENEWABLE_VINTAGES
@@ -109,6 +110,8 @@ class Config(BaseModel):
     run_post_processes: bool = True
     gen_mix_from_model_generation_data: bool = False
     calculate_uncertainty: bool = True
+
+    use_ilcd: bool = False
 
     add_residual_mix: bool = False
     add_rem_product_systems: bool = False
@@ -247,7 +250,8 @@ class Config(BaseModel):
         # Automatically generate default output namestr if not present
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
         if "namestr" not in specs or not specs["namestr"]:
-            specs["namestr"] = f"./output/{model_name}_jsonld_{timestamp}.zip"
+            output_name = f"{model_name}_jsonld_{timestamp}.zip"
+            specs["namestr"] = str(Path(output_dir) / output_name)
 
         specs["model_name"] = model_name
         return cls(**specs)
