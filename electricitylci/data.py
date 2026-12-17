@@ -10,6 +10,39 @@ __doc__ = """
 
 Changelog
 ---------
+TODO:
+-   create a configuration parameter to clear cached data on exit.
+
+2026-12-16
+-   Create a FEDEFL mapper object. Run comparison with v3 for coal mining.
+    The new implementation picks up 22 new rows for previously unmapped,
+    '1,2,3-Trimethylbenzene` emission to air.
+-   Implemented adding BA info to data frame with plant IDs.
+-   Add eLCI metadata handler.
+-   Make mapping_to_fedelemflows an offline parquet dataset.
+
+2026-12-15
+-   FIX: bug in unit conversion for coal model 2023 transport LCI
+    (coal quantity should be converted from short tons to kg).
+-   Implement coal transportation LCI.
+
+2026-12-14
+-   Incorporate `load_coal_mining_lci`, replacing `read_coal_mining`;
+    added support methods in elementaryflows.py; validated against version 3.
+
+2026-12-10
+-   Finish review of `_assign_netl_basins_and_codes`
+-   Finish `_apportion_page1_consumption`
+-   Test DataManager.build_upstream_coal_map against v3's
+    `generate_upstream_coal_map`; all facilities found in both;
+    some basin changes (about 12 of 350); some quantity changes (10%);
+    mostly matched; happy with superior methods in DataManager.
+
+2026-12-09
+- Find U.S. County FIPS public data source
+  https://www2.census.gov/geo/docs/reference/codes2020/national_county2020.txt (2020, text file, pipe delineated, 7 fields w/ header)
+  https://www2.census.gov/geo/docs/reference/codes/files/national_county.txt (2010; text file, comma separated, 5 fields w/o header)
+- Work on new, `build_upstream_coal_map`, and supporting methods.
 
 2026-12-08:
 - Start `build_cache` method, which reads config and gathers data.
@@ -18,7 +51,6 @@ Changelog
 - Two new properties to read local CSV datasets.
 - Read methods for EIA 7A (no parquet)
 - Load methods for EIA 923 schedules.
-- Pick up with coal_upstream (e.g., FIPS codes)
 
 2026-11-24:
 - Convert `read_bulk_zip` to handle one dataset at-a-time (if requested).
@@ -57,13 +89,10 @@ Changelog
 
 Methods managed
 ---------------
+- EIA-7A
 - EIA860
 - EIA923
 - EIA930
-
-Methods tagged for execution class
-----------------------------------
-- eia860_facilities.add_balancing_authorities_to_plants
 
 """
 
@@ -75,9 +104,12 @@ import importlib.util
 from importlib.resources import files, as_file
 import logging
 from pathlib import Path
-from typing import Optional, Union, Callable
+import re
+from typing import Optional, Union, Callable, Any
+import yaml
 
 from appdirs import user_data_dir
+import numpy as np
 import pandas as pd
 import requests
 from pyarrow import ArrowTypeError
@@ -85,11 +117,24 @@ from pyarrow import ArrowTypeError
 from electricitylci.bulk_eia_data import read_bulk_api
 from electricitylci.bulk_eia_data import read_bulk_zip
 from electricitylci.config import Config
+from electricitylci.fedefl import FedeflMapper
+from electricitylci.globals import COAL_MODEL_YEARS
+from electricitylci.globals import COAL_TRANSPORT_DICT
+from electricitylci.globals import COAL_TRANSPORT_MODES
+from electricitylci.globals import COAL_TRANSPORT_WORKSHEETS
+from electricitylci.globals import COAL_TYPE_CODES
+from electricitylci.globals import COAL_BASIN_CODES
+from electricitylci.globals import DEFAULT_2023_TRANSPORT_XLSX
+from electricitylci.globals import EDX_2023_TRANSPORT_PACKAGE
+from electricitylci.globals import EDX_2023_TRANSPORT_RESOURCE
 from electricitylci.globals import EIA860_BASE_URL
 from electricitylci.globals import EIA923_BASE_URL
 from electricitylci.globals import MISSING_TOKENS
 from electricitylci.globals import MONTHS
+from electricitylci.globals import STATE_ABBREV
+from electricitylci.utils import convert_factor
 from electricitylci.utils import download
+from electricitylci.utils import download_edx
 from electricitylci.utils import download_unzip
 from electricitylci.utils import read_spreadsheet_ml
 
@@ -109,27 +154,6 @@ class DataManager:
     # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
     # Class Variables
     # ////////////////////////////////////////////////////////////////////////
-    SUPPORTED_EIA860_DATASETS: tuple[str, ...] = (
-        "plant",                        # Used
-        "generator_operable",           # Used
-        "generator_proposed",
-        "generator_retired",
-        "enviro_assoc_boiler_gen",
-        "enviro_assoc_cooling",
-        "enviro_assoc_stack",
-        "enviro_assoc_particulate",
-        "enviro_assoc_so2",             # Used
-        "enviro_assoc_nox",             # Used
-        "enviro_assoc_mercury",
-        "enviro_equip_boiler_design",   # Used
-        "enviro_equip_standards",
-        "enviro_equip_cooling",
-        "enviro_equip_particulate",
-        "enviro_equip_fgd",
-        "enviro_equip_stack",
-    )
-    '''tuple : all valid dataset keys supported by load_eia860_sheet'''
-
     BOILER_FUEL_MONTHLY_PREFIXES: tuple[str, ...] = (
         "quantity_of_fuel_consumed",
         "mmbtu_per_unit",
@@ -138,8 +162,37 @@ class DataManager:
     )
     '''tuple : EIA 923 boiler fuel worksheet monthly data prefixes.'''
 
+    COUNTY_FIPS_URLS: dict[int, tuple[str, str, int | None]] = {
+        2020: (
+            "https://www2.census.gov/geo/docs/reference/codes2020/national_county2020.txt",
+            "|",
+            0,
+        ),
+        2010: (
+            "https://www2.census.gov/geo/docs/reference/codes/files/national_county.txt",
+            ",",
+            None,
+        ),
+    }
+    '''dict : Two census years' of county FIPS data.'''
+
+    COUNTY_SUFFIX_RE = re.compile(
+        r"\s+(?:County|Borough|Parish|Municipality|Census Area|City and Borough)$",
+        flags=re.IGNORECASE,
+    )
+    '''re.compile : County name suffixes (e.g., to remove).'''
+
     EIA_BULK_ZIP = 'EBA.zip'
     '''str : The EBA.zip filename for EIA930 bulk operator data.'''
+
+    EIA860_BA_COLS = [
+        "Plant Id",
+        "State",
+        "NERC Region",
+        "Balancing Authority Name",
+        "Balancing Authority Code",
+    ]
+    '''list : Balancing authority column names for EIA 860 load plant sheet.'''
 
     GEN_FUEL_MONTHLY_PREFIXES: tuple[str, ...] = (
         "quantity",
@@ -150,6 +203,9 @@ class DataManager:
         "netgen",
     )
     '''tuple : EIA 923 generation and fuel worksheet numeric column header prefixes.'''
+
+    PAREN_REGION_RE = re.compile(r"\s*\([^)]*\)\s*$")
+    '''re.compile : Find parenthetical text in a string.'''
 
     SCHED8_AEC_STRING_COLS: tuple[str, ...] = (
         "plant_id",
@@ -182,6 +238,27 @@ class DataManager:
     )
     '''tuple : Formatted column headers for number-formatted Schedule 8c AEC.'''
 
+    SUPPORTED_EIA860_DATASETS: tuple[str, ...] = (
+            "plant",                        # Used
+            "generator_operable",           # Used
+            "generator_proposed",
+            "generator_retired",
+            "enviro_assoc_boiler_gen",
+            "enviro_assoc_cooling",
+            "enviro_assoc_stack",
+            "enviro_assoc_particulate",
+            "enviro_assoc_so2",             # Used
+            "enviro_assoc_nox",             # Used
+            "enviro_assoc_mercury",
+            "enviro_equip_boiler_design",   # Used
+            "enviro_equip_standards",
+            "enviro_equip_cooling",
+            "enviro_equip_particulate",
+            "enviro_equip_fgd",
+            "enviro_equip_stack",
+        )
+    '''tuple : all valid dataset keys supported by load_eia860_sheet'''
+
     # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
     # Class Initialization
     # ////////////////////////////////////////////////////////////////////////
@@ -203,6 +280,12 @@ class DataManager:
         # Prepare a staging folder for pre-processed parquet files.
         self.staged_dir = self.data_root / "staged"
         self.staged_dir.mkdir(parents=True, exist_ok=True)
+
+        # Create FEDEFL mapper
+        self.fedefl = FedeflMapper(
+            staged_dir=self.staged_dir,
+            safe_convert=self._safe_convert_to_pyarrow
+        )
 
         # Static API URLs
         # TODO: Should these static URLs be class variables (rather than instance variables)?
@@ -244,7 +327,8 @@ class DataManager:
 
     @property
     def coal_basins_to_state(self) -> pd.DataFrame:
-        """Return data frame of U.S. state abbrev with up to two coal basins."""
+        """Return data frame of U.S. state abbreviations, each associate with
+        up to two EIA coal basins (basin1 and basin2)."""
         file_name = "coal_state_to_basin.csv"
         data_path = self.get_packaged_data_path(file_name)
         try:
@@ -253,6 +337,8 @@ class DataManager:
             self.logger.error("%s" % str(e))
             raise
         else:
+            # Data typing and cleaning.
+            df["state"] = df["state"].astype("string").str.strip().str.upper()
             return df
 
     @property
@@ -266,6 +352,9 @@ class DataManager:
             self.logger.error("%s" % str(e))
             raise
         else:
+            # Apply data typing and cleaning.
+            df["eia_basin"] = df["eia_basin"].astype("string").str.strip()
+            df["netl_basin"] = df["netl_basin"].astype("string").str.strip()
             return df
 
     @property
@@ -295,6 +384,105 @@ class DataManager:
     # Class Static Methods
     # ////////////////////////////////////////////////////////////////////////
     @staticmethod
+    def _build_county_region_lookup(eia7a_df: pd.DataFrame,
+                                    fips_df: pd.DataFrame,
+                                    ) -> pd.DataFrame:
+        """Map (state_abbrev, county3) -> coal_supply_region using EIA-7A and Census FIPS."""
+        # IN PROGRESS ----
+
+        eia7a_sub = eia7a_df[
+            ["mine_state", "mine_county", "coal_supply_region"]
+        ].dropna(
+            subset=["mine_state", "mine_county", "coal_supply_region"]
+        ).copy()
+
+        # Strip parenthetical region/coal-type suffixes
+        # (e.g., "Pennsylvania (Anthracite)" -> "Pennsylvania")
+        clean_state = (
+            eia7a_sub["mine_state"]
+            .astype("string")
+            .str.strip()
+            .str.replace(DataManager.PAREN_REGION_RE, "", regex=True)
+            .str.strip()
+        )
+        # Add state abbreviation
+        eia7a_sub["state_abbrev"] = (
+            clean_state.str.lower().map(STATE_ABBREV).str.upper().astype("string[pyarrow]")
+        )
+        # Make certain county names do not have legal terms (e.g., "Borough")
+        eia7a_sub["county_norm"] = DataManager._canonical_county_key(eia7a_sub["mine_county"])
+        eia7a_sub["coal_supply_region"] = eia7a_sub["coal_supply_region"].astype("string[pyarrow]")
+
+        # Count mine occurrences per (state_abbrev, county_norm,
+        # coal_supply_region) to pick modal region.
+        ranked = (
+            eia7a_sub.dropna(subset=["state_abbrev", "county_norm"])
+            .groupby(["state_abbrev", "county_norm", "coal_supply_region"], as_index=False)
+            .size()
+            .sort_values(["state_abbrev", "county_norm", "size"], ascending=[True, True, False])
+            .drop_duplicates(subset=["state_abbrev", "county_norm"], keep="first")
+        )
+
+        # Clean up county FIPS.
+        fips_norm = fips_df[["state_abbrev", "county_fips", "county_name"]].copy()
+        fips_norm["state_abbrev"] = fips_norm["state_abbrev"].astype("string").str.strip().str.upper()
+        fips_norm["county_fips"] = fips_norm["county_fips"].astype("string").str.strip().str.zfill(5)
+        fips_norm["county3"] = fips_norm["county_fips"].str.slice(2, 5)
+        fips_norm["county_norm"] = DataManager._canonical_county_key(
+            fips_norm["county_name"]
+        )
+
+        # Exact normalized county name join within state
+        # HOTFIX: use _canonical_county_key to fix capitalization, spacing,
+        # and punctuation challenges.
+        exact = ranked.merge(
+            fips_norm[["state_abbrev", "county3", "county_norm"]],
+            on=["state_abbrev", "county_norm"],
+            how="inner",
+        )
+
+        # Prefix fallback for unmatched (state_abbrev, county_norm) pairs in
+        # EIA-7A
+        matched_pairs = set(zip(exact["state_abbrev"], exact["county_norm"]))
+        unmatched_ranked = ranked[
+            ~ranked.apply(lambda r: (r["state_abbrev"], r["county_norm"]) in matched_pairs, axis=1)
+        ]
+
+        prefix_rows: list[dict[str, str]] = []
+        if not unmatched_ranked.empty:
+            fips_by_state = {
+                st: grp for st, grp in fips_norm.dropna(subset=["county_norm"]).groupby("state_abbrev")
+            }
+            for row in unmatched_ranked.itertuples(index=False):
+                state_fips_rows = fips_by_state.get(row.state_abbrev)
+                if state_fips_rows is None or pd.isna(row.county_norm):
+                    continue
+                hits = state_fips_rows[
+                    state_fips_rows["county_norm"].str.startswith(row.county_norm, na=False)
+                ]
+                for hit in hits.itertuples(index=False):
+                    prefix_rows.append(
+                        {
+                            "state_abbrev": row.state_abbrev,
+                            "county3": hit.county3,
+                            "coal_supply_region": row.coal_supply_region,
+                        }
+                    )
+
+        combined = pd.concat(
+            [
+                exact[["state_abbrev", "county3", "coal_supply_region"]],
+                pd.DataFrame(prefix_rows, columns=["state_abbrev", "county3", "coal_supply_region"]),
+            ],
+            ignore_index=True,
+        ).drop_duplicates(subset=["state_abbrev", "county3"], keep="first")
+
+        combined["state_abbrev"] = combined["state_abbrev"].astype("string[pyarrow]")
+        combined["county3"] = combined["county3"].astype("string").str.zfill(3).astype("string[pyarrow]")
+        combined["coal_supply_region"] = combined["coal_supply_region"].astype("string[pyarrow]")
+        return combined
+
+    @staticmethod
     def _coerce_numeric_cols(df: pd.DataFrame, columns: list[str] | tuple[str, ...]) -> pd.DataFrame:
         """Clean missing markers (e.g. '.') and coerce columns to numeric before PyArrow cast."""
         for col in columns:
@@ -307,6 +495,15 @@ class DataManager:
                 )
                 df[col] = pd.to_numeric(cleaned, errors="coerce")
         return df
+
+    @staticmethod
+    def _is_missing(val: object) -> bool:
+        """Return True for None, pd.NA, or float NaN scalars."""
+        if val is None or val is pd.NA:
+            return True
+        if isinstance(val, float) and pd.isna(val):
+            return True
+        return False
 
     @staticmethod
     def _normalize_str_ids(df: pd.DataFrame,
@@ -323,6 +520,68 @@ class DataManager:
                 )
                 df[col] = cleaned.astype("string[pyarrow]")
         return df
+
+    @staticmethod
+    def _normalize_transport_codes(series: pd.Series) -> pd.Series:
+        """Map legacy transport column names and aliases to canonical mode names."""
+        cleaned = series.astype("string").str.strip()
+        combined_map = {**COAL_TRANSPORT_DICT}
+        return cleaned.replace(combined_map).astype("string[pyarrow]")
+
+    @staticmethod
+    def _process_coal_transport_2023_lci(df: pd.DataFrame,
+                                         flow_map_df: pd.DataFrame,
+                                         mode_name: str,
+                                         ) -> pd.DataFrame:
+        """Map the 2023 transport mode emission sheet onto canonical FEDEFL flows."""
+        merged = flow_map_df.merge(
+            df,
+            left_on=["TargetFlowName", "TargetFlowContext", "TargetUnit"],
+            right_on=["Name", "Compartment", "Unit"],
+            how="left",
+        )
+
+        # Barge and Ocean Vessel can omit flows such as Mercury and Aldehydes,
+        # CS; fall back to target flow metadata and 0.0 per kg*km when
+        # unmatched.
+        merged["Name"] = (
+            merged["Name"]
+            .fillna(merged["TargetFlowName"])
+            .astype("string[pyarrow]")
+        )
+        merged["Compartment"] = (
+            merged["Compartment"]
+            .fillna(merged["TargetFlowContext"])
+            .astype("string[pyarrow]")
+        )
+        merged["Unit"] = (
+            merged["Unit"]
+            .fillna(merged["TargetUnit"])
+            .astype("string[pyarrow]")
+        )
+
+        amount_col = "Amount (per kg*km)"
+        merged["FlowAmount"] = (
+            pd.to_numeric(merged[amount_col], errors="coerce")
+            .fillna(0.0)
+            .astype("float64")
+        )
+        merged["FlowUUID"] = merged["TargetFlowUUID"].astype("string[pyarrow]")
+        merged["coal_source_code"] = pd.Series(
+            [str(mode_name)] * len(merged),
+            index=merged.index,
+            dtype="string[pyarrow]",
+        )
+
+        drop_cols = [
+            "TargetFlowName",
+            "TargetFlowContext",
+            "TargetUnit",
+            "TargetFlowUUID",
+            "Category",
+            amount_col,
+        ]
+        return merged.drop(columns=drop_cols, errors="ignore")
 
     @staticmethod
     def _read_csv_to_pd(file_path) -> pd.DataFrame:
@@ -359,6 +618,32 @@ class DataManager:
         if preferred == "calamine" and importlib.util.find_spec("python_calamine") is not None:
             return "calamine"
         return "openpyxl"
+
+    @staticmethod
+    def _canonical_county_key(series: pd.Series) -> pd.Series:
+        """Build a punctuation-, spacing-, and case-insensitive county match key."""
+        saint_prefix_re = re.compile(r"\bst\.?\s+", flags=re.IGNORECASE)
+        non_alnum_re = re.compile(r"[^a-z0-9]+")
+
+        s = series.astype("string").str.strip().str.lower()
+        s = s.str.replace(
+            DataManager.COUNTY_SUFFIX_RE, "", regex=True).str.strip()
+        s = s.str.replace(saint_prefix_re, "st ", regex=True)
+        # Collapse spaces, periods, hyphens, and apostrophes
+        # (e.g., "De Kalb" == "DeKalb", "St. Clair" == "St Clair",
+        # "McLean" == "Mclean")
+        s = s.str.replace(non_alnum_re, "", regex=True)
+        return s.replace(
+            {"": pd.NA, "nan": pd.NA, "<NA>": pd.NA}).astype("string[pyarrow]")
+
+    @staticmethod
+    def _clean_county_name(series: pd.Series) -> pd.Series:
+        """Return normalized county/equivalent names with trailing legal suffixes removed."""
+        cleaned = series.astype("string").str.strip()
+        stripped = cleaned.str.replace(
+            DataManager.COUNTY_SUFFIX_RE, "", regex=True).str.strip()
+        return stripped.replace(
+            {"": pd.NA, "nan": pd.NA, "<NA>": pd.NA}).astype("string[pyarrow]")
 
     @staticmethod
     def _clean_df_column_names(df: pd.DataFrame) -> pd.DataFrame:
@@ -494,9 +779,572 @@ class DataManager:
 
         return df.convert_dtypes(dtype_backend="pyarrow")
 
+    @staticmethod
+    def _safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
+        """Divide two float64 series safely, returning 0.0 where denominator is 0 or NA."""
+        num = numerator.astype("float64")
+        den = denominator.astype("float64")
+        valid = den.notna() & (den != 0.0)
+        out = pd.Series(0.0, index=num.index, dtype="float64")
+        out.loc[valid] = num.loc[valid] / den.loc[valid]
+        return out
+
     # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
     # Private Class Methods
     # ////////////////////////////////////////////////////////////////////////
+    def _apportion_page1_consumption(self,
+                                     coded: pd.DataFrame,
+                                     gen_fuel: pd.DataFrame,
+                                     ) -> pd.DataFrame:
+        """Compute mass/energy fractions and apportion EIA-923 Page 1 coal & RC consumption."""
+        # Set the data formats for this method.
+        receipts_clean = coded.copy()
+        receipts_clean["plant_id"] = (
+            receipts_clean["plant_id"].astype("string").str.strip().astype("string[pyarrow]")
+        )
+        receipts_clean["coal_type"] = (
+            receipts_clean["coal_type"].astype("string").str.strip().str.upper().astype("string[pyarrow]")
+        )
+        receipts_clean["coal_source_code"] = (
+            receipts_clean["coal_source_code"]
+            .astype("string")
+            .str.strip()
+            .str.upper()
+            .astype("string[pyarrow]")
+        )
+        receipts_clean["quantity"] = receipts_clean["quantity"].astype("float64")
+        receipts_clean["heat_input"] = receipts_clean["heat_input"].astype("float64")
+
+        # 1. Aggregate receipts by (plant_id, coal_type, coal_source_code)
+        grouped = receipts_clean.groupby(
+            ["plant_id", "coal_type", "coal_source_code"],
+            as_index=False,
+            dropna=False,
+        )[["quantity", "heat_input"]].sum()
+
+        # Within (plant_id, coal_type) totals
+        type_qty_total = grouped.groupby(
+            ["plant_id", "coal_type"],
+            dropna=False
+        )["quantity"].transform("sum")
+
+        type_heat_total = grouped.groupby(
+            ["plant_id", "coal_type"], dropna=False
+        )["heat_input"].transform("sum")
+
+        # Across plant_id totals
+        plant_qty_total = grouped.groupby(
+            ["plant_id"], dropna=False
+        )["quantity"].transform("sum")
+
+        plant_heat_total = grouped.groupby(
+            ["plant_id"], dropna=False
+        )["heat_input"].transform("sum")
+
+        grouped["mass_fraction"] = self._safe_divide(
+            grouped["quantity"],
+            type_qty_total
+        )
+        grouped["energy_fraction"] = self._safe_divide(
+            grouped["heat_input"],
+            type_heat_total
+        )
+        grouped["mass_fraction_total"] = self._safe_divide(
+            grouped["quantity"],
+            plant_qty_total
+        )
+        grouped["energy_fraction_total"] = self._safe_divide(
+            grouped["heat_input"],
+            plant_heat_total
+        )
+
+        # 2. Aggregate EIA-923 Page 1 generation & fuel consumption by
+        #    (plant_id, coal_type)
+        gf = gen_fuel[[
+            "plant_id",
+            "reported_fuel_type_code",
+            "electric_fuel_consumption_quantity",
+            "elec_fuel_consumption_mmbtu",
+        ]].copy()
+
+        gf["plant_id"] = gf["plant_id"].astype("string").str.strip().astype("string[pyarrow]")
+        fuel_code_upper = gf["reported_fuel_type_code"].astype("string").str.strip().str.upper()
+        gf["coal_type"] = fuel_code_upper.map(
+            {k.upper(): v.upper() for k, v in COAL_TYPE_CODES.items()}
+        ).astype("string[pyarrow]")
+
+        gf["electric_fuel_consumption_quantity"] = gf["electric_fuel_consumption_quantity"].astype("float64")
+        gf["elec_fuel_consumption_mmbtu"] = gf["elec_fuel_consumption_mmbtu"].astype("float64")
+
+        # Remove non-coal fuel types.
+        gf_coal = gf.dropna(subset=["coal_type"])
+        page1_grouped = gf_coal.groupby(
+            ["plant_id", "coal_type"],
+            as_index=False,
+            dropna=False
+        )[[
+            "electric_fuel_consumption_quantity",
+            "elec_fuel_consumption_mmbtu"
+        ]].sum()
+
+        # Extract Refined Coal (RC) consumption per plant_id
+        rc_rows = page1_grouped[page1_grouped["coal_type"] == "RC"].copy()
+        rc_by_plant = (
+            rc_rows.groupby(
+                "plant_id",
+                as_index=False,
+                dropna=False
+            )[[
+                "electric_fuel_consumption_quantity",
+                "elec_fuel_consumption_mmbtu"
+            ]].sum().rename(
+                columns={
+                    "electric_fuel_consumption_quantity": "rc_coal_quantity",
+                    "elec_fuel_consumption_mmbtu": "rc_coal_mmbtu",
+                }
+            )
+        )
+
+        # 3. Join Page 1 consumption and RC totals onto receipt source rows
+        merged = grouped.merge(
+            page1_grouped,
+            on=["plant_id", "coal_type"],
+            how="left",
+        ).merge(
+            rc_by_plant,
+            on="plant_id",
+            how="left",
+        )
+
+        # Apportion Page 1 fuel consumption by coal_type share
+        has_p1_qty = merged["electric_fuel_consumption_quantity"].notna()
+        has_p1_heat = merged["elec_fuel_consumption_mmbtu"].notna()
+
+        new_quantity = pd.Series(0.0, index=merged.index, dtype="float64")
+        new_heat_input = pd.Series(0.0, index=merged.index, dtype="float64")
+
+        new_quantity.loc[has_p1_qty] = (
+            merged.loc[has_p1_qty, "mass_fraction"]
+            * merged.loc[has_p1_qty, "electric_fuel_consumption_quantity"]
+        )
+        new_heat_input.loc[has_p1_heat] = (
+            merged.loc[has_p1_heat, "energy_fraction"]
+            * merged.loc[has_p1_heat, "elec_fuel_consumption_mmbtu"]
+        )
+
+        # Add Refined Coal (RC) apportioned across the plant's total coal
+        # receipts
+        has_rc_qty = merged["rc_coal_quantity"].notna()
+        has_rc_heat = merged["rc_coal_mmbtu"].notna()
+
+        new_quantity.loc[has_rc_qty] += (
+            merged.loc[has_rc_qty, "mass_fraction_total"] * merged.loc[has_rc_qty, "rc_coal_quantity"]
+        )
+        new_heat_input.loc[has_rc_heat] += (
+            merged.loc[has_rc_heat, "energy_fraction_total"] * merged.loc[has_rc_heat, "rc_coal_mmbtu"]
+        )
+
+        result = pd.DataFrame(
+            {
+                "plant_id": merged["plant_id"],
+                "coal_source_code": merged["coal_source_code"],
+                "quantity": new_quantity,
+                "heat_input": new_heat_input,
+            }
+        )
+        return result
+
+    def _assign_netl_basins_and_codes(self,
+                                      df: pd.DataFrame,
+                                      ) -> pd.DataFrame:
+        """Assign NETL basins, coal types, heat input, and coal_source_code values."""
+        # NOTE: `out` represents the matched supply regions for EIA 923 fuel
+        # receipts based on EIA 7A reports (MSHA).
+        out = df.copy()
+
+        # Key piece of information: to map EIA to NETL basin names.
+        eia_to_netl = self.eia_to_netl_basins.copy()
+        eia_basin_to_netl = dict(
+            zip(eia_to_netl["eia_basin"], eia_to_netl["netl_basin"])
+        )
+
+        # 1. Map matched EIA coal supply regions to NETL basins from MSHA/
+        #    county FIPS matching
+        eia_basin = out["eia_coal_supply_region"].astype("string").str.strip()
+
+        # 2. State-level fallback for rows still missing an EIA basin.
+        #    (e.g., IMP, C02, C03, <NA>)
+        missing_eia_basin = eia_basin.isna()
+        if missing_eia_basin.any():
+            # Key piece of information: EIA basin(s) associated with each state.
+            state_df = self.coal_basins_to_state.copy()
+            state_key = state_df["state"].astype("string").str.strip().str.upper()
+            b1_map = dict(
+                zip(state_key, state_df["basin1"].astype("string").str.strip())
+            )
+            b2_map = dict(
+                zip(state_key, state_df["basin2"].astype("string").str.strip())
+            )
+
+            # Create series of EIA basin names associate with each state.
+            receipt_state = out["coalmine_state"].astype("string").str.strip().str.upper()
+            # Note: there are not NaNs to fill as all rows have a basin1 entry.
+            state_eia_basin = receipt_state.map(b1_map).fillna(receipt_state.map(b2_map))
+
+            # For 2023, there are 30 rows unmatched.
+            # These are plants with no coalmine info from KY, ND, NM, OH, WV.
+
+            # Update coal supply region based on state map.
+            eia_basin = eia_basin.where(~missing_eia_basin, state_eia_basin)
+            newly_state_matched = (
+                missing_eia_basin
+                & state_eia_basin.notna()
+                & (out["region_match_source"] == "unmatched")
+            )
+            out.loc[newly_state_matched, "region_match_source"] = "state_basin"
+
+        # Map resolved EIA basin name -> NETL basin name
+        out["netl_basin"] = eia_basin.map(eia_basin_to_netl)
+
+        # 3. Lignite overrides for Interior and Western regions
+        energy_src = out["energy_source"].astype("string").str.strip().str.upper()
+        eia_basin_clean = eia_basin.astype("string").str.strip()
+
+        out.loc[
+            (energy_src == "LIG") & (eia_basin_clean == "Interior"),
+            "netl_basin"
+        ] = "Gulf Lignite"
+
+        out.loc[
+            (energy_src == "LIG") & (eia_basin_clean == "Western"),
+            "netl_basin"
+        ] = "Lignite"
+
+
+        # 4. Map coal_type and compute heat_input (MMBtu)
+        netl_basin_clean = out["netl_basin"].astype("string").str.strip()
+        out["coal_basin_code"] = netl_basin_clean.map(COAL_BASIN_CODES).astype("string[pyarrow]")
+        out["coal_type"] = energy_src.map(COAL_TYPE_CODES).astype("string[pyarrow]")
+        out["heat_input"] = (
+            out["quantity"].astype("float64")
+            * out["average_heat_content"].astype("float64")
+        )
+
+        # 5. Drop rows missing required code components and build vectorized
+        #    coal_source_code.
+        #    NOTE: in 2023, 'coalmine_type' was the limiting factor.
+        required_cols = ["netl_basin", "coal_type", "coalmine_type"]
+        before_drop = len(out)
+        out = out.dropna(subset=required_cols).copy()
+        dropped = before_drop - len(out)
+        if dropped > 0:
+            self.logger.info(
+                f"Dropped {dropped} coal receipt rows missing {required_cols} before coding."
+            )
+
+        basin_code = out["coal_basin_code"].astype("string").str.strip()
+        type_code = out["coal_type"].astype("string").str.strip()
+        mtype_code = out["coalmine_type"].astype("string").str.strip()
+
+        # NOTE: defines the coal source code (basin + coal type + mine type)
+        out["coal_source_code"] = (
+            basin_code + "-" + type_code + "-" + mtype_code
+        ).str.upper().astype("string[pyarrow]")
+        out["netl_basin"] = out["netl_basin"].astype("string").str.strip().astype("string[pyarrow]")
+        out["coal_basin_code"] = basin_code.str.upper().astype("string[pyarrow]")
+        out["coal_type"] = type_code.str.upper().astype("string[pyarrow]")
+
+        return out
+
+    def _make_2023_coal_transport_data(self, year: int) -> pd.DataFrame:
+        """Build 2023 coal transport distances (kg * km) by plant, basin, and NERC region.
+
+        Reads EIA 923 generation and EIA-7A coal quantities and heat input,
+        maps plants to NERC region using EIA 860, combines with coal transport
+        distances by mode based on NETL's 2023 coal model, and gap-fills
+        missing modes using the U.S. average.
+
+        Parameters
+        ----------
+        year : int
+            The data year for EIA fuel receipts + generation and EIA-7A public
+            coal.
+        """
+        target_year = int(year)
+
+        # 1. Upstream coal map provides plant_id, coal_source_code, and
+        #    quantity (short tons).
+        coal_map_df = self.build_upstream_coal_map(year=target_year).copy()
+        coal_map_df["plant_id"] = (
+            coal_map_df["plant_id"].astype("string").str.strip().astype("string[pyarrow]")
+        )
+        # Extract basin type from coal source code (basin + coal type + mine)
+        coal_map_df["Basin"] = (
+            coal_map_df["coal_source_code"]
+            .astype("string")
+            .str.split("-", n=1)
+            .str[0]
+            .str.strip()
+            .str.upper()
+            .astype("string[pyarrow]")
+        )
+        coal_map_df["quantity"] = pd.to_numeric(
+            coal_map_df["quantity"], errors="coerce").astype("float64")
+        coal_map_df = coal_map_df.drop(
+            columns=["coal_source_code", "heat_input"], errors="ignore")
+
+        # 2. Map plant_id -> NERC Region from EIA-860
+        ba_cols = [
+            'plant_id', 'state','nerc_region',
+            'balancing_authority_code','balancing_authority_name'
+        ]
+        ba_region_df = self.load_eia860_sheet(
+            "plant", target_year, columns=ba_cols).copy()
+        plant_col = "Plant Id" if "Plant Id" in ba_region_df.columns else "plant_id"
+        nerc_col = "NERC Region" if "NERC Region" in ba_region_df.columns else "nerc_region"
+
+        region_map = (
+            ba_region_df[[plant_col, nerc_col]]
+            .dropna(subset=[plant_col])
+            .assign(
+                _plant_key=lambda d: d[plant_col].astype("string").str.strip(),
+                _nerc_val=lambda d: d[nerc_col].astype("string").str.strip(),
+            )
+            .drop_duplicates(subset=["_plant_key"], keep="first")
+        )
+        region_lookup = dict(
+            zip(region_map["_plant_key"], region_map["_nerc_val"]))
+
+        # NOTE: for 2023, there are 17 unmatched facilities for NERC region.
+        # One is 6288 in AK. Others are not in EIA860 (e.g., 8827, 8837, 8845).
+        coal_map_df["NERC Region"] = (
+            coal_map_df["plant_id"].astype("string").map(region_lookup).astype("string[pyarrow]")
+        )
+
+        # 3. Load NETL's 2023 coal transport distance table (miles)
+        transport_path = self.get_packaged_data_path(
+            "coal/2023/coal_transport_dist.csv"
+        )
+        if not transport_path.is_file():
+            raise FileNotFoundError(
+                f"Failed to find 2023 coal transportation data file, {transport_path!s}"
+            )
+
+        # Includes columns: 'Basin', 'NERC Region', 'Belt', 'Truck',
+        # 'Barge', 'Ocean Vessel', and 'Train'.
+        coal_trans_df = pd.read_csv(transport_path, low_memory=False)
+        basin_code_map = {**COAL_BASIN_CODES, "West/North West": "WNW"}
+
+        # Fix Train to Railroad.
+        if "Train" in coal_trans_df.columns and "Railroad" not in coal_trans_df.columns:
+            coal_trans_df = coal_trans_df.rename(columns={"Train": "Railroad"})
+
+        raw_basin = coal_trans_df["Basin"].astype("string").str.strip()
+        is_us_avg = raw_basin.str.lower() == "u.s. average"
+        us_avg_rows = coal_trans_df.loc[is_us_avg].reset_index(drop=True)
+
+        coal_trans_df = coal_trans_df.loc[~is_us_avg].copy()
+        coal_trans_df["Basin"] = (
+            coal_trans_df["Basin"]
+            .astype("string")
+            .str.strip()
+            .map(basin_code_map)
+            .astype("string[pyarrow]")
+        )
+        if "NERC Region" in coal_trans_df.columns:
+            coal_trans_df["NERC Region"] = (
+                coal_trans_df["NERC Region"].astype("string").str.strip().astype("string[pyarrow]")
+            )
+
+        mode_cols = [
+            c for c in COAL_TRANSPORT_MODES if c in coal_trans_df.columns]
+        for col in mode_cols:
+            coal_trans_df[col] = pd.to_numeric(
+                coal_trans_df[col], errors="coerce").astype("float64")
+
+        coal_trans_df = coal_trans_df.dropna(
+            subset=["Basin", "NERC Region"]).copy()
+
+        # 4. Merge on (Basin, NERC Region) and fill missing mode distances
+        #    from U.S. Average
+        merged = coal_map_df.merge(
+            coal_trans_df,
+            on=["Basin", "NERC Region"],
+            how="left",
+        )
+
+        for col in mode_cols:
+            us_val = (
+                float(pd.to_numeric(us_avg_rows.loc[0, col], errors="coerce"))
+                if (not us_avg_rows.empty and col in us_avg_rows.columns)
+                else 0.0
+            )
+            merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(us_val).astype("float64")
+
+        # 5. Convert miles -> km and multiply by coal quantity in kg
+        #    (short_tons * short_ton_to_kg)
+        mi_to_km = convert_factor("mi", "km")
+        short_ton_to_kg = convert_factor("short_ton", "kg")
+        coal_kg = merged["quantity"].fillna(0.0).astype("float64") * short_ton_to_kg
+
+        for col in mode_cols:
+            merged[col] = merged[col] * mi_to_km * coal_kg
+
+        return merged
+
+    def _map_coal_mining_fedelemflows(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Normalize NETL flow names, map to FEDEFL, drop unmatched emissions, and sync UUIDs.
+
+        Notes
+        -----
+        Replaces coal_upstream.py -> fix_coal_mining_lci
+        """
+        self.logger.info("Mapping coal mining flows to FEDEFL")
+        base = self.fedefl.correct_netl_flow_names(df, amount_col="Results")
+
+        orig_uuid = (
+            base["FlowUUID"].astype("string")
+            if "FlowUUID" in base.columns
+            else pd.Series(pd.NA, index=base.index, dtype="string")
+        )
+        if "FlowUUID" in base.columns:
+            base = base.rename(columns={"FlowUUID": "FlowUUID_orig"})
+
+        mapped = self.fedefl.map_flows(
+            base,
+            scope="full",
+            amount_col="Results",
+            keep_source_list_name=True
+        )
+        flow_type = mapped["FlowType"].astype("string") if "FlowType" in mapped.columns else base["FlowType"].astype("string")
+        mapped_uuid = mapped["FlowUUID"].astype("string") if "FlowUUID" in mapped.columns else pd.Series(pd.NA, index=base.index, dtype="string")
+
+        if "input" in mapped.columns:
+            is_input = mapped["input"].astype("boolean").fillna(False)
+        elif "input" in base.columns:
+            is_input = base["input"].astype("boolean").fillna(False)
+        else:
+            is_input = pd.Series(False, index=base.index, dtype="boolean")
+
+        is_elem = flow_type == "ELEMENTARY_FLOW"
+        is_unmapped_elem = is_elem & mapped_uuid.isna() & (~is_input)
+
+        dropped_count = int(is_unmapped_elem.sum())
+        if dropped_count > 0:
+            self.logger.info(f"Dropping {dropped_count} unmatched non-input elementary flows")
+
+        keep_mask = ~is_unmapped_elem
+        out = base.loc[keep_mask].copy().reset_index(drop=True)
+        mapped_kept = mapped.loc[keep_mask].copy().reset_index(drop=True)
+        orig_uuid_kept = orig_uuid.loc[keep_mask].reset_index(drop=True)
+        mapped_uuid_kept = mapped_uuid.loc[keep_mask].reset_index(drop=True)
+        flow_type_kept = flow_type.loc[keep_mask].reset_index(drop=True)
+        is_input_kept = is_input.loc[keep_mask].reset_index(drop=True)
+
+        if "FlowUUID_orig" in out.columns:
+            out = out.drop(columns=["FlowUUID_orig"])
+        out["FlowUUID"] = orig_uuid_kept
+
+        update_mask = (flow_type_kept == "ELEMENTARY_FLOW") & mapped_uuid_kept.notna() & (~is_input_kept)
+        updated_count = int(update_mask.sum())
+        if updated_count > 0:
+            self.logger.info(
+                f"Updating {updated_count} FlowUUIDs, Compartments, and Units from FEDEFL"
+            )
+            out.loc[update_mask, "FlowUUID"] = mapped_uuid_kept.loc[update_mask]
+            if "Compartment" in mapped_kept.columns:
+                out.loc[update_mask, "Compartment"] = mapped_kept.loc[update_mask, "Compartment"]
+            if "Unit" in mapped_kept.columns:
+                out.loc[update_mask, "Unit"] = mapped_kept.loc[update_mask, "Unit"]
+
+        return out
+
+    def _match_coal_supply_regions(self,
+                                   receipts_df: pd.DataFrame,
+                                   eia7a_df: pd.DataFrame,
+                                   fips_df: pd.DataFrame,
+                                   ) -> pd.DataFrame:
+        """Match EIA-923 coal fuel receipts to EIA coal supply regions via MSHA and FIPS."""
+        df = receipts_df.copy()
+
+        # Pass 1: Match on coalmine_msha_id -> EIA-7A msha_id
+        msha_lookup = (
+            eia7a_df[["msha_id", "coal_supply_region"]]
+            .dropna(subset=["msha_id", "coal_supply_region"])
+            .assign(msha_id=lambda d: d["msha_id"].astype("string").str.strip())
+            .loc[lambda d: d["msha_id"] != ""]
+            .drop_duplicates(subset=["msha_id"], keep="first")
+            .rename(columns={"coal_supply_region": "_msha_region"})
+        )
+        msha_lookup["msha_id"] = msha_lookup["msha_id"].astype("string[pyarrow]")
+        msha_lookup["_msha_region"] = msha_lookup["_msha_region"].astype("string[pyarrow]")
+
+        # Add public coal MSHA data to EIA 923 fuel receipts.
+        df = df.merge(
+            msha_lookup,
+            how="left",
+            left_on="coalmine_msha_id",
+            right_on="msha_id",
+        ).drop(columns=["msha_id"])
+        df["eia_coal_supply_region"] = df["_msha_region"].astype("string[pyarrow]")
+
+        # Note where msha matches were successful.
+        df["region_match_source"] = pd.Series(
+            ["msha" if pd.notna(v) else pd.NA for v in df["eia_coal_supply_region"]],
+            index=df.index,
+            dtype="string[pyarrow]",
+        )
+
+        # Pass 2: Match remaining rows via (coalmine_state, coalmine_county)
+        # and Census FIPS
+        unmatched_mask = df["eia_coal_supply_region"].isna()
+        if unmatched_mask.any():
+            # Find county3 FIPS for each State-County pair in EIA 7A.
+            county_lookup = self._build_county_region_lookup(
+                eia7a_df=eia7a_df, fips_df=fips_df).rename(
+                columns={"coal_supply_region": "_fips_region"}
+            )
+
+            # Create utility fields for matching state key and county3 key.
+            unmatched_sub = df.loc[unmatched_mask, ["coalmine_state", "coalmine_county"]].copy()
+            unmatched_sub["_orig_idx"] = unmatched_sub.index
+            unmatched_sub["_state_key"] = (
+                unmatched_sub["coalmine_state"].astype("string").str.strip().str.upper()
+            )
+            raw_county = unmatched_sub["coalmine_county"].astype("string").str.strip()
+            unmatched_sub["_county3_key"] = raw_county.where(
+                raw_county.str.fullmatch(r"\d+").fillna(False),
+                pd.NA,
+            ).str.zfill(3)
+
+            # Add `_fips_region` to unmatched rows.
+            fips_matched = unmatched_sub.merge(
+                county_lookup,
+                how="left",
+                left_on=["_state_key", "_county3_key"],
+                right_on=["state_abbrev", "county3"],
+            ).set_index("_orig_idx")
+
+            # Add matches to EIA coal supply region and note their source.
+            newly_matched = fips_matched["_fips_region"].notna()
+            df.loc[
+                newly_matched[newly_matched].index,
+                "eia_coal_supply_region"
+            ] = (
+                fips_matched.loc[newly_matched, "_fips_region"].astype("string[pyarrow]")
+            )
+            df.loc[newly_matched[newly_matched].index, "region_match_source"] = "county_fips"
+
+        df["region_match_source"] = df["region_match_source"].fillna(
+            "unmatched").astype("string[pyarrow]")
+        df = df.drop(columns=["_msha_region"], errors="ignore")
+
+        counts = df["region_match_source"].value_counts(dropna=False).to_dict()
+        self.logger.info(
+            f"Coal supply region matching complete ({len(df)} receipt rows): {counts}"
+        )
+        return df
+
     def _postprocess_boiler_fuel(self, df: pd.DataFrame) -> pd.DataFrame:
         """Apply Page 3-specific identifier cleanup before PyArrow conversion."""
         df = self._normalize_str_ids(df, columns=("plant_id", "boiler_id"))
@@ -509,10 +1357,19 @@ class DataManager:
 
     def _postprocess_fuel_receipts(self, df: pd.DataFrame) -> pd.DataFrame:
         """Apply Page 5-specific identifier cleanup before PyArrow conversion."""
-        return self._normalize_str_ids(
+        df = self._normalize_str_ids(
             df,
             columns=("plant_id", "coalmine_msha_id", "coalmine_county"),
         )
+        if "coalmine_county" in df.columns:
+            county = df["coalmine_county"].str.strip()
+            # Pad purely numeric county codes (e.g., "1" or "01" -> "001") while
+            # preserving non-numeric codes like "IMP", "C02", "C03", and <NA>.
+            is_digits = county.str.fullmatch(r"\d+").fillna(False)
+            padded = county.where(~is_digits, county.str.zfill(3))
+            df["coalmine_county"] = padded.astype("string[pyarrow]")
+
+        return df
 
     def _postprocess_generation_and_fuel(self, df: pd.DataFrame) -> pd.DataFrame:
         """Apply Page 1-specific identifier cleanup before PyArrow conversion."""
@@ -556,7 +1413,17 @@ class DataManager:
         else:
             raise ValueError(f"Unknown EIA-930 dataset type: {dataset_type}")
 
-    def _save_staged_parquet(self, df: pd.DataFrame, filename: str) -> None:
+    def _resolve_process_metadata_path(self) -> Path:
+        """Resolve ``process_metadata.yml`` from DataManager paths or package data."""
+        pkg_candidate = self.get_packaged_data_path("process_metadata.yml")
+        if pkg_candidate.is_file():
+            return pkg_candidate
+
+        raise FileNotFoundError(
+            "Could not locate 'process_metadata.yml' in DataManager paths or package data."
+        )
+
+    def _save_staged_parquet(self, df: pd.DataFrame, filename: str) -> pd.DataFrame:
         """Helper to safely convert data to PyArrow and write Zstd-compressed Parquet."""
         parquet_path = Path(self.staged_dir) / filename
 
@@ -736,10 +1603,42 @@ class DataManager:
         return matched_path
 
     # ==========================================
-    # PILLAR 1: Flexible-Year Data Readers
+    # PILLAR 1: Data Readers
     # ==========================================
+    def generation_years(self) -> list[int]:
+        """Return sorted unique generation and inventory years from model specs."""
+        years: list[int] = []
+
+        eia_year = getattr(self.config, "eia_gen_year", None)
+        if eia_year is not None and not self._is_missing(eia_year):
+            years.append(int(eia_year))
+
+        if bool(getattr(self.config, "include_renewable_generation", False)):
+            years.append(2016)
+        if bool(getattr(self.config, "include_netl_water", False)):
+            years.append(2016)
+
+        inv_interest = getattr(self.config, "inventories_of_interest", None)
+        if isinstance(inv_interest, dict):
+            for val in inv_interest.values():
+                if val is not None and not self._is_missing(val):
+                    years.append(int(val))
+
+        return sorted(set(years))
+
+    def get_census_dir(self) -> Path:
+        return self.data_root / "census"
+
     def get_cer_dir(self) -> Path:
         return self.data_root / "cer_rec"
+
+    def get_coal_transport_cache_name(self, model_year, eia_year):
+        """Build Zstd Parquet cache path scoped to EIA year for 2023."""
+        if model_year == 2023:
+            if eia_year is None:
+                raise ValueError("gen_year is required when target_year is 2023.")
+            return f"coal_transport_2023_{int(eia_year)}.parquet"
+        return f"coal_transport_{model_year}.parquet"
 
     def get_eia7a_dir(self, year: Optional[int] = None) -> Path:
         """Resolve the EIA-7A data store directory for any specified year (defaults to EIA generation year)."""
@@ -846,6 +1745,379 @@ class DataManager:
             return df
         else:
             raise OSError("Failed to access file, %s" % file_path)
+
+    def load_coal_mining_lci(self,
+                             year: int | None = None,
+                             force_reprocess: bool = False,
+                             ) -> pd.DataFrame:
+        """Load and stage NETL coal mining LCI (per kg of coal processed at mine)."""
+        target_year = int(
+            year if year is not None else self.config.coal_model_year
+        )
+        if target_year not in COAL_MODEL_YEARS:
+            raise ValueError(
+                f"Unsupported coal mining LCI year {target_year}; "
+                f"expected one of {COAL_MODEL_YEARS}."
+            )
+
+        parquet_name = f"coal_mining_lci_{target_year}.parquet"
+        cache_path = self.staged_dir / parquet_name
+
+        if cache_path.exists() and not force_reprocess:
+            self.logger.info(
+                f"Returned cached coal mining LCI for {target_year}"
+            )
+            return pd.read_parquet(
+                cache_path, engine="pyarrow", dtype_backend="pyarrow"
+            )
+
+        # NOTE: this is a packaged dataset with the repo.
+        raw_path = self.get_packaged_data_path(
+            f"coal/{target_year}/coal_mining_lci.csv"
+        )
+        if target_year == 2023:
+            self.logger.info("Reading 2023 coal model mining inventory")
+            cm_df = pd.read_csv(raw_path, low_memory=False)
+            cm_df = self._map_coal_mining_fedelemflows(cm_df)
+        else:  # target_year == 2020
+            self.logger.info("Reading 2020 coal model mining inventory")
+            cm_df = pd.read_csv(raw_path, low_memory=False)
+            cm_df = cm_df.drop(columns=["flow.@type"], errors="ignore").rename(
+                columns={
+                    "flow.categoryPath": "Compartment",
+                    "flow.name": "FlowName",
+                    "flow.refUnit": "Unit",
+                    "flow.flowType": "FlowType",
+                    "Scenario": "Coal Code",
+                    "flow.@id": "FlowUUID",
+                    "p50": "Results",
+                }
+            )
+            cm_df["Compartment"] = cm_df["Compartment"].map(
+                self.fedefl.parse_category_path)
+
+        cm_df = self.fedefl.assign_prime_context(cm_df).reset_index(drop=True)
+        cm_df = self._save_staged_parquet(cm_df, parquet_name)
+        return cm_df
+
+    def load_coal_transport_2020_lci(self,
+                                     force_reprocess: bool = False,
+                                     ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Load 2020 coal transport mode factors (per kg*km) and flowmapping sheet."""
+        factors_pq_name =  "coal_transport_factors_2020.parquet"
+        map_pq_name = "coal_transport_flowmap_2020.parquet"
+        factors_cache = self.staged_dir / factors_pq_name
+        map_cache = self.staged_dir / map_pq_name
+
+        if (
+            not force_reprocess
+            and factors_cache.is_file()
+            and map_cache.is_file()
+        ):
+            factors_df = pd.read_parquet(
+                factors_cache, engine="pyarrow", dtype_backend="pyarrow"
+            )
+            map_df = pd.read_parquet(
+                map_cache, engine="pyarrow", dtype_backend="pyarrow"
+            )
+            return factors_df, map_df
+
+        xlsx_path = self.get_packaged_data_path(
+            "Coal_model_transportation_inventory.xlsx"
+        )
+        if not xlsx_path.is_file():
+            raise FileNotFoundError(
+                f"Missing 2020 coal transportation workbook: {xlsx_path!s}"
+            )
+
+        engine = self._resolve_excel_engine()
+        factors_df = pd.read_excel(
+            xlsx_path, sheet_name="transportation", engine=engine)
+        factors_df = factors_df.rename(columns={"Modes": "coal_source_code"})
+        factors_df["coal_source_code"] = self._normalize_transport_codes(
+            factors_df["coal_source_code"]
+        )
+
+        map_df = pd.read_excel(
+            xlsx_path, sheet_name="flowmapping", engine=engine)
+
+        self.logger.info(f"Caching {factors_pq_name}")
+        factors_df = self._save_staged_parquet(factors_df, factors_pq_name)
+
+        self.logger.info(f"Caching {map_pq_name}")
+        map_df = self._save_staged_parquet(map_df, map_pq_name)
+        return factors_df, map_df
+
+    def load_coal_transport_2023_lci(self,
+                                     coal_xlsx: str | Path | None = None,
+                                     force_reprocess: bool = False,
+                                     ) -> pd.DataFrame:
+        """Load and stage 2023 NETL coal transportation emission factors (units per kg*km)."""
+        parquet_name = "coal_transport_lci_2023.parquet"
+        cache_path = self.staged_dir / parquet_name
+
+        if cache_path.exists() and not force_reprocess and coal_xlsx is None:
+            self.logger.info(f"Reading cached {parquet_name}")
+            return pd.read_parquet(
+                cache_path, engine="pyarrow", dtype_backend="pyarrow")
+
+        if coal_xlsx is not None and str(coal_xlsx).strip():
+            xlsx_path = Path(coal_xlsx)
+        else:
+            netl_dir = self.get_netl_dir()
+            xlsx_path = netl_dir / DEFAULT_2023_TRANSPORT_XLSX
+
+            if not xlsx_path.is_file():
+                netl_dir.mkdir(parents=True, exist_ok=True)
+                is_good, downloaded_name = download_edx(
+                    EDX_2023_TRANSPORT_RESOURCE,
+                    self.config.edx_api_key,
+                    str(netl_dir),
+                )
+                if is_good and downloaded_name:
+                    xlsx_path = netl_dir / downloaded_name
+
+        if not xlsx_path.is_file():
+            edx_url = (
+                f"https://edx.netl.doe.gov/dataset/{EDX_2023_TRANSPORT_PACKAGE}"
+                f"/resource/{EDX_2023_TRANSPORT_RESOURCE}"
+            )
+            raise FileNotFoundError(
+                "Failed to acquire NETL transportation inventory! "
+                f"If you do not have an EDX API key, manually download the resource here: "
+                f"{edx_url}; copy it to your local data directory ({xlsx_path.parent}), "
+                "and re-run the model."
+            )
+
+        excel_engine = self._resolve_excel_engine()
+
+        # Load the flow mapping dataset once to get the 41 air emissions we
+        # want and pass it to the private processing method.
+        flow_map_path = self.get_packaged_data_path(
+            "Coal_model_transportation_inventory.xlsx")
+        flow_map_df = pd.read_excel(
+            flow_map_path,
+            sheet_name="flowmapping",
+            usecols="C:F",
+            engine=excel_engine,
+        )
+
+        self.logger.info(
+            f"Generating 2023 coal transportation inventory data from {xlsx_path.name}"
+        )
+        frames: list[pd.DataFrame] = []
+
+        for sheet in COAL_TRANSPORT_WORKSHEETS:
+            trans_df = pd.read_excel(
+                xlsx_path,
+                sheet_name=sheet,
+                skiprows=2,
+                usecols="H:J,L",
+                engine=excel_engine,
+            )
+            trans_df.columns = [
+                re.sub(r"\.1$", "", str(c)).strip() for c in trans_df.columns]
+            trans_df["Compartment"] = (
+                trans_df["Category"]
+                .astype("string")
+                .str.replace("Elementary Flows/", "", regex=False)
+                .str.strip()
+            )
+            processed = self._process_coal_transport_2023_lci(
+                trans_df, flow_map_df, sheet)
+            frames.append(processed)
+
+        t_emissions = pd.concat(frames, ignore_index=True)
+        t_emissions["coal_source_code"] = (
+            t_emissions["coal_source_code"]
+            .astype("string")
+            .str.strip()
+            .replace(COAL_TRANSPORT_DICT)
+            .astype("string[pyarrow]")
+        )
+
+        self.logger.info(f"Caching coal transport LCI to {parquet_name}")
+        t_emissions = self._save_staged_parquet(t_emissions, parquet_name)
+        return t_emissions
+
+    def load_coal_transportation(self,
+                                 model_year: int | None = None,
+                                 eia_year: int | None = None,
+                                 force_reprocess: bool = False,
+                                 ) -> pd.DataFrame:
+        """Load coal transportation functional unit data (kg * km) by plant and mode based on given coal model year and EIA dataset year."""
+        target_year = int(
+            model_year if model_year is not None else self.config.coal_model_year
+        )
+        if target_year not in COAL_MODEL_YEARS:
+            raise ValueError(
+                f"Unsupported coal transportation year {target_year}; "
+                f"expected one of {COAL_MODEL_YEARS}."
+            )
+        gen_year = int(
+            eia_year if eia_year is not None else self.config.eia_gen_year
+        )
+
+        parquet_name = self.get_coal_transport_cache_name(target_year, gen_year)
+        cache_path = self.staged_dir / parquet_name
+
+        if cache_path.exists() and not force_reprocess:
+            self.logger.info(f"Reading data from cache, {parquet_name}")
+            return pd.read_parquet(
+                cache_path, engine="pyarrow", dtype_backend="pyarrow"
+            )
+
+        # NOTE: this is the repo data folder.
+        data_dir = self.get_packaged_data_path("")
+
+        if target_year == 2020:
+            self.logger.info(
+                "Using 2016 coal baseline transportation distance data.")
+            abb_path = data_dir / "2016_Coal_Trans_By_Plant_ABB_Data.csv"
+            df = pd.read_csv(abb_path, low_memory=False)
+            melted = df.melt(
+                id_vars=["Plant Government ID"],
+                var_name="Transport",
+                value_name="value",
+            )
+            # NOTE: the 2016 transportation functional unit is ton*miles;
+            # convert to kg*km
+            melted["quantity"] = pd.to_numeric(
+                melted["value"], errors="coerce"
+            ) * convert_factor("short_ton*mi", "kg*km")
+            out = pd.DataFrame(
+                {
+                    "plant_id": melted["Plant Government ID"].astype("string").str.strip(),
+                    "coal_source_code": self._normalize_transport_codes(melted["Transport"]),
+                    "quantity": melted["quantity"].astype("float64"),
+                }
+            )
+        else:  # target_year == 2023
+            self.logger.info(
+                "Using 2023 coal model transportation distance data.")
+            raw_2023 = self._make_2023_coal_transport_data(gen_year).copy()
+
+            available_modes = [
+                m for m in COAL_TRANSPORT_MODES if m in raw_2023.columns]
+            melted = raw_2023.melt(
+                id_vars=["plant_id"],
+                value_vars=available_modes,
+                var_name="coal_source_code",
+                value_name="value",
+            )
+            melted["plant_id"] = melted["plant_id"].astype("string").str.strip()
+            melted["value"] = pd.to_numeric(melted["value"], errors="coerce")
+
+            out = (
+                melted.groupby(
+                    ["plant_id", "coal_source_code"],
+                    as_index=False,
+                    dropna=False)["value"]
+                .sum()
+                .rename(columns={"value": "quantity"})
+            )
+            out["quantity"] = out["quantity"].astype("float64")
+
+        out = out.dropna(
+            subset=["plant_id", "coal_source_code", "quantity"]).reset_index(drop=True)
+        out["plant_id"] = out["plant_id"].astype("string[pyarrow]")
+        out["coal_source_code"] = out["coal_source_code"].astype("string[pyarrow]")
+        out["quantity"] = out["quantity"].astype("float64")
+
+        self.logger.info(f"Caching coal transportation to {parquet_name}")
+        out = self._safe_convert_to_pyarrow(out)
+        out.to_parquet(cache_path, engine="pyarrow", compression="zstd", index=False)
+        return out
+
+    def load_county_fips_reference(self,
+                                   vintage: int = 2020,
+                                   force_reprocess: bool = False,
+                                   ) -> pd.DataFrame:
+        """Load U.S. county FIPS reference data for ``2020`` (current) or ``2010`` (legacy).
+
+        Stages ``county_fips_{vintage}.parquet`` (Zstd-compressed) in census
+        subfolder located in ``self.staged_dir``.
+        """
+        if vintage not in self.COUNTY_FIPS_URLS:
+            raise ValueError(
+                f"Unsupported county FIPS vintage {vintage!r}; expected 2010 or 2020."
+            )
+
+        parquet_name = f"county_fips_{vintage}.parquet"
+        parquet_path = self.staged_dir / parquet_name
+
+        if parquet_path.exists() and not force_reprocess:
+            self.logger.info("Reading Census FIPS from local parquet file")
+            return pd.read_parquet(
+                parquet_path, engine="pyarrow", dtype_backend="pyarrow"
+            )
+
+        # Read URL, text file separator and header row index from class dict;
+        # Look for local copy of the text file.
+        source_dir = self.get_census_dir()
+        src_arg, sep, header = self.COUNTY_FIPS_URLS[vintage]
+        source_name = Path(src_arg).name
+        source_path, _ = self.find_file_in_folder(
+            source_dir, [source_name], True
+        )
+
+        # Download the text file is the parent folder or expected file does not
+        # exist.
+        if not source_dir.exists() or source_path is None:
+            self.logger.info(f"Downloading Census FIPS for {vintage}")
+            source_dir.mkdir(parents=True, exist_ok=True)
+            self.download_census_fips(vintage)
+            source_path, _ = self.find_file_in_folder(
+                source_dir, [source_name], True
+            )
+
+        self.logger.info("Reading Census FIPS from local text file.")
+        raw_df = pd.read_csv(
+            source_path,
+            sep=sep,
+            header=header,
+            dtype=str,
+            keep_default_na=False,
+            encoding="utf-8",
+            encoding_errors="replace",
+        )
+
+        # Manually assign the 2010 headers.
+        if header is None:
+            raw_df.columns = [
+                "state_abbrev",
+                "state_fips",
+                "county_fips",
+                "county_name_raw",
+                "classfp",
+            ]
+            df = raw_df
+        else:
+            df = self._clean_df_column_names(raw_df).rename(
+                columns={
+                    "state": "state_abbrev",
+                    "statefp": "state_fips",
+                    "countyfp": "county_fips",
+                    "countyname": "county_name_raw",
+                }
+            )
+
+        state_fp = df["state_fips"].astype("string").str.strip().str.zfill(2)
+        county_3 = df["county_fips"].astype("string").str.strip().str.zfill(3)
+        raw_name = df["county_name_raw"].astype("string").str.strip()
+
+        out = pd.DataFrame(
+            {
+                "state_abbrev": df["state_abbrev"].astype("string").str.strip().str.upper(),
+                "state_fips": state_fp.astype("string[pyarrow]"),
+                "county_fips": (state_fp + county_3).astype("string[pyarrow]"),
+                "county_name_raw": raw_name.astype("string[pyarrow]"),
+                "county_name": self._clean_county_name(raw_name),
+            }
+        )
+        self.logger.info(f"Staged {vintage} Census FIPS to parquet")
+        out = self._save_staged_parquet(out, parquet_name)
+        return out
 
     def load_eia860_sheet(
         self,
@@ -1157,7 +2429,7 @@ class DataManager:
             -   'average_heat_content' (float), heat content of the fuel in
                 millions of Btus per physical unit to the nearest 0.01.
             -   'coalmine_county' (str), Mine Location. County, listed by
-                County FIPS code or 'IMP' for imported.
+                County3 FIPS code or 'IMP' for imported.
             -   'coalmine_msha_id' (str), Mine Safety and Health Administration
                 Identification Number.
             -   'coalmine_state' (str), Two-character state abbreviation.
@@ -1169,7 +2441,8 @@ class DataManager:
             -   'plant_id' (str), Plant ID.
             -   'plant_name' (str), Plant name.
             -   'plant_state' (str), Two-character state abbreviation.
-            -   'quantity' (int), Consumption of fuel type in physical units.
+            -   'quantity' (int), Consumption of fuel type in physical units
+                (e.g., short tons for coal, barrels for oil, mcf for gas).
             -   'year' (int), EIA schedule year (e.g., 2023).
         """
         df = self._stage_eia923_table(
@@ -1297,7 +2570,7 @@ class DataManager:
 
         # 1. Return instantly if Parquet cache exists
         if parquet_path.exists():
-            logging.info(
+            self.logger.info(
                 f"Loading staged EIA-930 {dataset_type} from cache: "
                 f"{parquet_filename}"
             )
@@ -1306,7 +2579,7 @@ class DataManager:
             )
 
         # 2. Otherwise, ingest via configured source (ZIP vs API)
-        logging.info(
+        self.logger.info(
             f"Parquet cache missing for EIA-930 {dataset_type} ({yr}). "
             "Ingesting raw source..."
         )
@@ -1314,12 +2587,12 @@ class DataManager:
         if self.config.use_eia_bulk_zip:
             # ZIP ingestion parses all 3 datasets at once; cache all three to
             # avoid redundant work
-            logging.info(f"Requesting {dataset_type} from bulk zip...")
+            self.logger.info(f"Requesting {dataset_type} from bulk zip...")
             df = self._read_bulk_zip_to_tidy(dataset_type, yr)
             df = self._save_staged_parquet(df, parquet_filename)
             return df
         else:
-            logging.info(f"Requesting {dataset_type} from bulk API...")
+            self.logger.info(f"Requesting {dataset_type} from bulk API...")
             # API ingestion fetches per dataset
             df = self._read_bulk_api_dataset(dataset_type, yr)
             df = self._save_staged_parquet(df, parquet_filename)
@@ -1363,7 +2636,7 @@ class DataManager:
         """
         expected_7a_folder = self.get_eia7a_dir(year)
         if not expected_7a_folder.exists():
-            logging.info("Downloading EIA public coal Excel workbook")
+            self.logger.info("Downloading EIA public coal Excel workbook")
             self.download_eia7a_data(year)
 
         eia7a_path = self.find_file_in_folder(
@@ -1444,6 +2717,33 @@ class DataManager:
             return df
         else:
             raise OSError("Failed to access file, %s" % file_path)
+
+    def load_process_metadata(self,
+                              metadata_path: Path | str | None = None,
+                              ) -> dict[str, Any]:
+        """Load and cache openLCA process metadata from ``process_metadata.yml``.
+
+        Notably, generates class variable, ``_process_metadata`` on-the-fly.
+        """
+        if metadata_path is None and hasattr(self, "_process_metadata"):
+            return self._process_metadata
+
+        resolved_path = (
+            Path(metadata_path)
+            if metadata_path is not None
+            else self._resolve_process_metadata_path()
+        )
+        with resolved_path.open(encoding="utf-8") as handle:
+            loaded = yaml.safe_load(handle) or {}
+
+        if not isinstance(loaded, dict):
+            raise ValueError(
+                f"Expected mapping in '{resolved_path}', got {type(loaded).__name__}."
+            )
+
+        if metadata_path is None:
+            self._process_metadata = loaded
+        return loaded
 
     def load_stewi_facility_parquet(self, inventory_name: str = "eGRID") -> pd.DataFrame:
         """Loads StEWI facility parquet files from the shared parent stewi directory."""
@@ -1537,12 +2837,26 @@ class DataManager:
 
         df[val_col_name] = pd.to_numeric(df[val_col_name], errors="coerce")
 
-        logging.info(f"Finished tidying {data_type}")
+        self.logger.info(f"Finished tidying {data_type}")
         return df.convert_dtypes(dtype_backend="pyarrow")
 
     # ==========================================
     # PILLAR 2: API Downloader Methods
     # ==========================================
+    def download_census_fips(self, vintage):
+        """Helper method to download the Census county FIPS text file."""
+        if vintage in self.COUNTY_FIPS_URLS:
+            url, _, _ = self.COUNTY_FIPS_URLS[vintage]
+            source_dir = self.get_census_dir()
+            source_file = Path(url).name
+            source_path = source_dir / source_file
+            download(url, source_path)
+        else:
+            raise ValueError(
+                f"Unsupported county FIPS vintage {vintage!r}; "
+                "expected 2010 or 2020"
+            )
+
     def download_cer_rec_data(self):
         """Download the Electricity Trade Summary Figure Data workbook.
 
@@ -1604,7 +2918,7 @@ class DataManager:
         url = eia7a_base_url + name
 
         try:
-            logging.info('Downloading EIA 7-A data...')
+            self.logger.info('Downloading EIA 7-A data...')
             eia_7a_file = requests.get(url)
             # Without this, an error page from EIA is saved as the workbook
             # and the failure only shows up later as an unreadable Excel file.
@@ -1614,7 +2928,7 @@ class DataManager:
             file_path = save_path / name
             file_path.write_bytes(eia_7a_file.content)
         except Exception as e:
-            logging.warning(
+            self.logger.warning(
                 'Error downloading eia-7a (%s): try manually downloading '
                 'from %s' % (e, url)
             )
@@ -1672,6 +2986,131 @@ class DataManager:
     # ==========================================
     # PILLAR 3: Pre-Processing & Harmonization
     # ==========================================
+    def add_balancing_authorities_to_plants(self,
+                                            plant_df: pd.DataFrame,
+                                            plant_col: str,
+                                            year: int,
+                                            ) -> tuple[pd.DataFrame, dict[int, str]]:
+        """Attach EIA-860 balancing authority columns and return a plant-ID lookup."""
+        if plant_col not in plant_df.columns:
+            raise KeyError(f"Column '{plant_col}' not found in plant_df.")
+
+        if plant_df.empty:
+            return plant_df.copy(), {}
+
+        eia_df = self.load_eia860_sheet(
+            "plant",
+            year,
+            columns=self.EIA860_BA_COLS,
+        ).copy()
+
+        ba_name_col = eia_df["Balancing Authority Name"].astype("string").str.strip()
+
+        # Remove rows with no balancing authority name or code.
+        eia_df["Balancing Authority Name"] = ba_name_col.mask(
+            ba_name_col == "No BA", pd.NA
+        )
+        eia_df = eia_df.dropna(
+            subset=["Balancing Authority Name", "Balancing Authority Code"],
+            how="all",
+        ).copy()
+
+        # The reference table with BA_Acronym as the index.
+        ba_codes = self.preprocess_eia930_ref_data()
+        if isinstance(ba_codes, pd.DataFrame) and "BA_Name" in ba_codes.columns:
+            ba_name_map = ba_codes["BA_Name"]
+        else:
+            ba_name_map = ba_codes
+
+        eia_df["Balancing Authority Name"] = (
+            eia_df["Balancing Authority Code"].map(ba_name_map)
+        )
+
+        eia_df["Plant Id"] = pd.to_numeric(eia_df["Plant Id"], errors="coerce")
+        eia_df = eia_df.dropna(subset=["Plant Id"]).copy()
+        eia_df["Plant Id"] = eia_df["Plant Id"].astype("int32")
+        eia_df = eia_df.drop_duplicates(subset=["Plant Id"], keep="first")
+
+        out_df = plant_df.copy()
+        out_df[plant_col] = pd.to_numeric(
+            out_df[plant_col], errors="raise").astype("int32")
+
+        eia_plants = set(eia_df["Plant Id"].tolist())
+        user_plants = set(out_df[plant_col].tolist())
+        missing_plants = user_plants - eia_plants
+        if missing_plants:
+            self.logger.warning(
+                "Found %d plants without balancing authority info!",
+                len(missing_plants),
+            )
+
+        merged_df = out_df.merge(
+            eia_df,
+            how="left",
+            left_on=plant_col,
+            right_on="Plant Id",
+        )
+
+        plant_ba_dict: dict[int, str] = {
+            int(pid): str(ba_name)
+            for pid, ba_name in zip(
+                eia_df["Plant Id"].tolist(),
+                eia_df["Balancing Authority Name"].tolist(),
+            )
+            if pd.notna(ba_name) and not (
+                isinstance(ba_name, float) and np.isnan(ba_name)
+            )
+        }
+
+        return self._safe_convert_to_pyarrow(merged_df), plant_ba_dict
+
+    def build_upstream_coal_map(self,
+                                year: int,
+                                fips_vintage: int = 2020,
+                                force_reprocess: bool = False,
+                                ) -> pd.DataFrame:
+        """Curate plant-level coal source codes, quantities, and heat inputs for ``year`` by combining EIA923 fuel receipts and generation with
+        EIA-7A public coal data.
+
+        Stages ``upstream_coal_map_{year}.parquet`` (Zstd-compressed) in
+        ``self.staged_dir``.
+
+        Notes
+        -----
+        Edge cases worth checking on your year data:
+
+        1. Plants with 'RC' on Page 1 but zero coal rows in ``coded``.
+        2. Plants in ``coded`` with no matching (plant_id, coal_type) on Page 1.
+        """
+        parquet_name = f"upstream_coal_map_{year}.parquet"
+        parquet_path = self.staged_dir / parquet_name
+
+        if parquet_path.exists() and not force_reprocess:
+            self.logger.info(f"Reading data from cache, {parquet_name}")
+            return pd.read_parquet(
+                parquet_path, engine="pyarrow", dtype_backend="pyarrow"
+            )
+
+        receipts = self.load_eia923_fuel_receipts(
+            year=year, fuel_groups=("Coal",)
+        )
+        eia7a = self.load_eia7a_public_coal(year=year)
+        fips = self.load_county_fips_reference(vintage=fips_vintage)
+        gen_fuel = self.load_eia923_generation_and_fuel(year=year)
+
+        # Tested for 2023.
+        # {'msha': 6975, 'county_fips': 871, 'unmatched': 185}
+        matched = self._match_coal_supply_regions(receipts, eia7a, fips)
+        # Tested 2023: 52 rows dropped without required column data.
+        coded = self._assign_netl_basins_and_codes(matched)
+        curated = self._apportion_page1_consumption(coded, gen_fuel)
+
+        self.logger.info(
+            f"Staging upstream coal map to parquet, {parquet_name}."
+        )
+        curated = self._save_staged_parquet(curated, parquet_name)
+        return curated
+
     def preprocess_cer_rec(self, force_reprocess: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Process the Annual Electricity Export Flows to the U.S. published by
         Canada Energy Regulator, utilizing staged Parquet files for high
@@ -1948,7 +3387,7 @@ class DataManager:
         df = self._save_staged_parquet(df, parquet_name)
         self.logger.info(
             "Successfully processed and staged EIA-930 reference table to "
-            "Parquet."
+            f"{parquet_name}."
         )
 
         return df.set_index("BA_Acronym")
@@ -2114,6 +3553,19 @@ if __name__ == '__main__':
     data = DataManager(config)
     root_logger = data.config.get_logger()
 
+    # Unit conversions (see also `convert_factor` utility method)
+    from electricitylci.utils import UNIT_FACTORS
+    UNIT_FACTORS
+
+    # Generation year list (based on configuration settings).
+    data.generation_years()
+
+    # eLCI process metadata.
+    data.load_process_metadata()
+
+    # Census County FIPS.
+    df = data.load_county_fips_reference()
+
     # EIA 7A. Public coal data.
     df = data.load_eia7a_public_coal(2021)
     df = data.load_eia7a_public_coal(2023)
@@ -2152,6 +3604,18 @@ if __name__ == '__main__':
     # CER-REC. EnergyFutures Canadian BA generation data.
     df = data.preprocess_energyfutures_data()
 
-    # Local dataset: EIA-to-NETL basin data frame map.
+    # Local datasets: EIA-to-NETL basin data frame map.
     data.eia_to_netl_basins
     data.coal_basins_to_state
+
+    # Coal.
+    # Upstream map
+    df = data.build_upstream_coal_map(2023)
+    # Mining LCI
+    df = data.load_coal_mining_lci() # uses data.config.coal_model_year
+    df = data.load_coal_mining_lci(2020)  # legacy coal model
+    # Transport distances
+    df = data.load_coal_transportation() # uses coal model and eia gen years
+    df = data.load_coal_transportation(2020) # legacy transport data
+    # Transport LCI
+    df = data.load_coal_transport_2023_lci()
