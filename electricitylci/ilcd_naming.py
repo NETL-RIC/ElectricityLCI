@@ -20,57 +20,58 @@ import re
 
 def apply_ilcd_naming(p_name, p_location):
     """
-    This function reads a dictionary of processes and applies ILCD naming 
-    conventions to the process names. The function identifies the appropriate 
-    renaming function based on the process name and modifies the process name 
+    This function reads a dictionary of processes and applies ILCD naming
+    conventions to the process names. The function identifies the appropriate
+    renaming function based on the process name and modifies the process name
     in place. Process categories with different naming functions include:
         * Consumption mix at grid
         * Consumption mix at user
         * Generation at source
-        * Generation mix 
+        * Generation mix
         * Plant Construction
         * Fuel production
         * Natural gas extraction, processing and transport
 
     The general ILCD naming convention is as follows:
-    "Base name; treatment received, production route(s), standard(s) fulfilled; 
+    "Base name; treatment received, production route(s), standard(s) fulfilled;
         production or consumption type, location type; quantitative flow properties"
-    
-    The naming convention applied slightly varies based on the type of 
-    process and is highlighted in the documentation of each renaming function.  
+
+    The naming convention applied slightly varies based on the type of
+    process and is highlighted in the documentation of each renaming function.
 
     Parameters:
-        elci_dict (dict): A dictionary containing process information, including 
+        elci_dict (dict): A dictionary containing process information, including
         process names and locations.
-    
+
     Returns:
-        None: The function modifies the input dictionary in place, renaming the 
+        None: The function modifies the input dictionary in place, renaming the
         processes according to ILCD conventions.
     """
     renaming_f = get_renaming_function(p_name)
     if renaming_f:
         p_name = renaming_f(p_name, p_location)
     else:
-        logging.warning(f"No renaming function found for process: {p_name}." 
+        logging.warning(f"No renaming function found for process: {p_name}."
                         f"Process name will remain unchanged.")
 
     return p_name
+
 
 # Helper Function - Get appropriate renaming function based on process name
 ###########################################################################
 def get_renaming_function(name):
     """
     TODO - log anything that doesn't match - include any failed processes from renaming functions
-    This function returns the appropriate renaming function based on the process name. 
-    A dictionary of renaming functions is defined, where the keys are the prefixes of 
+    This function returns the appropriate renaming function based on the process name.
+    A dictionary of renaming functions is defined, where the keys are the prefixes of
     the process names and the values are the corresponding renaming functions.
-    
+
     Parameters:
         name (str): The name of the process to be renamed.
-    
+
     Returns:
-        function: The renaming function corresponding to the process name prefix, 
-        or None if no match is found.    
+        function: The renaming function corresponding to the process name prefix,
+        or None if no match is found.
     """
     renaming_functions = {
         "Electricity; at grid; consumption mix": rename_consumption_mix_at_grid,
@@ -100,42 +101,43 @@ def get_renaming_function(name):
 ###########################################################################
 def rename_consumption_mix_at_grid(p_name, location):
     """
-  	This is the renaming function for electricity consumption mix at grid 
+  	This is the renaming function for electricity consumption mix at grid
     processes. The main elements in the final name are:
         * Consumption mix setting - Consumption mix or Residual consumption mix
         * Regional Aggregation - eGRID, NERC, BA, US, FERC, EIA
-        * Region - the location of the process - retrieved from the process 
+        * Region - the location of the process - retrieved from the process
                 location attribute
-    
+
     Final name format:
-        Electricity grid mix; {Consumption mix setting}; at grid; {Regional 
+        Electricity grid mix; {Consumption mix setting}; at grid; {Regional
             Aggregation}; {Region}
         Example:
             Electricity grid mix; Consumption mix; at grid; FERC; Southeast
-    
+
     Parameters:
         p_name (str): The original process name.
         location (str): The location of the process, used to determine the region.
-    
+
     Returns:
         str: The renamed process name in ILCD format.
-    
+
     Example:
-        In[1]:  'Electricity; at grid; consumption mix - Alcoa Power Generating, 
-                Inc. - Yadkin Division - BA - Alcoa Power Generating, Inc. - Yadkin 
+        In[1]:  'Electricity; at grid; consumption mix - Alcoa Power Generating,
+                Inc. - Yadkin Division - BA - Alcoa Power Generating, Inc. - Yadkin
                 Division'
-        Out[2]: 'Electricity grid mix; Consumption mix; at grid; BA; Alcoa Power 
+        Out[2]: 'Electricity grid mix; Consumption mix; at grid; BA; Alcoa Power
                 Generating, Inc. - Yadkin Division'
     """
     try:
         cons_mix_setting = (
-            "Residual consumption mix" 
-            if "residual" in p_name.lower() 
+            "Residual consumption mix"
+            if "residual" in p_name.lower()
             else "Consumption mix"
         )
     except Exception as e:
-        logging.warning(f"Error determining consumption mix setting for process: "
-                        f"{p_name} - defaulting to 'Consumption mix'.")
+        logging.warning(
+            f"Error determining consumption mix setting for process: "
+            f"{p_name} - defaulting to 'Consumption mix'.")
         cons_mix_setting = "Consumption mix"
 
     try:
@@ -152,7 +154,7 @@ def rename_consumption_mix_at_grid(p_name, location):
     region = location
     try:
         new_n = (
-            f"Electricity grid mix; {cons_mix_setting}; at grid; " 
+            f"Electricity grid mix; {cons_mix_setting}; at grid; "
             f"{regional_aggregation}; {region}"
         )
     except Exception as e:
@@ -163,37 +165,35 @@ def rename_consumption_mix_at_grid(p_name, location):
 
 def rename_consumption_mix_at_user(p_name, location):
     """
-    This method renames electricity consumption mix at user processes to follow the
-    ILCD naming convention. The main elements in the final name are:
+    This method renames electricity consumption mix at user processes to follow
+    the ILCD naming convention. The main elements in the final name are:
         * Consumption mix setting - Consumption mix or Residual consumption mix
         * Regional Aggregation - eGRID, NERC, BA, US, FERC, EIA
-        * Region - the location of the process - retrieved from the process 
+        * Region - the location of the process - retrieved from the process
                 location attribute
 
     Final name format:
-        Electricity grid mix; {Consumption mix setting}; at user; {Regional 
+        Electricity grid mix; {Consumption mix setting}; at user; {Regional
             Aggregation}; {Region}; 120 V, AC
         Example:
-            Electricity grid mix; Consumption mix; at user; FERC; Southeast; 120 V, AC
+            Electricity grid mix; Consumption mix; at user; FERC; Southeast;
+            120 V, AC
 
     Parameters:
         p_name (str): The original process name.
         location (str): The location of the process, used to determine the region.
-    
+
     Returns:
         str: The renamed process name in ILCD format.
-    
+
     Example:
-        In[1]:  'Electricity; at user; residual consumption mix - Alcoa Power 
-                Generating, Inc. - Yadkin Division - BA - Alcoa Power Generating, 
-                Inc. - Yadkin Division'
-        Out [2] 'Electricity grid mix; Residual consumption mix; at user; BA; Alcoa 
-                Power Generating, Inc. - Yadkin Division; 120 V, AC'
-    """    
+        >>> In[1]:  'Electricity; at user; residual consumption mix - Alcoa Power Generating, Inc. - Yadkin Division - BA - Alcoa Power Generating, Inc. - Yadkin Division'
+        Out [2] 'Electricity grid mix; Residual consumption mix; at user; BA; Alcoa Power Generating, Inc. - Yadkin Division; 120 V, AC'
+    """
     try:
         cons_mix_setting = (
-            "Residual consumption mix" 
-            if "residual" in p_name.lower() 
+            "Residual consumption mix"
+            if "residual" in p_name.lower()
             else "Consumption mix"
         )
     except Exception as e:
@@ -231,31 +231,32 @@ def rename_consumption_mix_at_user(p_name, location):
 
     return new_n
 
+
 def rename_generation_at_source(p_name, location):
     """
-    This method renames electricity generation at source processes to follow 
+    This method renames electricity generation at source processes to follow
     the ILCD naming convention. The main elements in the final name are:
-        * Operator - the operator of the electricity generation source 
+        * Operator - the operator of the electricity generation source
         (e.g., Midcontinent Independent System Operator)
-    
+
     Final name format:
         Electricity generation; at grid; {location_operator}; high-voltage
         Example:
-            Electricity generation; at grid; Midcontinent Independent 
+            Electricity generation; at grid; Midcontinent Independent
             System Operator; high-voltage
-    
+
     Parameters:
         p_name (str): The original process name.
-        location (str): The location of the process, used to determine 
-            the operator.    
-    
+        location (str): The location of the process, used to determine
+            the operator.
+
     Returns:
         str: The renamed process name in ILCD format.
-    
+
     Example:
-        In[1]:  "Electricity - BIOMASS - Arizona Public Service Company - 
+        In[1]:  "Electricity - BIOMASS - Arizona Public Service Company -
                 Arizona Public Service Company"
-        Out[2]: 'Electricity generation; biomass; Arizona Public Service 
+        Out[2]: 'Electricity generation; biomass; Arizona Public Service
                 Company; high-voltage'
     """
     try:
@@ -280,18 +281,18 @@ def rename_generation_at_source(p_name, location):
         "oil": "Oil-fired power plant",
         "solar": "Solar photovoltaic farm",
         "wind": "Wind farm",
-        "solarthermal": "Solar thermal power plant", 
+        "solarthermal": "Solar thermal power plant",
         "all": "All",
     }
 
     source = sources_map.get(source, source)
 
     if location is None:
-        operator = "unspecified operator" 
+        operator = "unspecified operator"
     else:
         operator = location
 
-    try: 
+    try:
         new_n = f"Electricity generation; {source}; {operator}; high-voltage"
     except Exception as e:
         logging.error(
@@ -301,37 +302,38 @@ def rename_generation_at_source(p_name, location):
 
     return new_n
 
+
 def rename_generation_mix(p_name, location):
     """
-    This method renames electricity generation mix processes to follow the 
+    This method renames electricity generation mix processes to follow the
     ILCD naming convention. The main elements in the final name are:
         * Generation mix setting - Generation mix or Residual generation mix
-        * Region - the location of the process - retrieved from the process 
+        * Region - the location of the process - retrieved from the process
             location attribute
-    
+
     Final name format:
         Electricity grid mix; {generation mix setting}; at grid; {Region}
         Example:
-            Electricity grid mix; Generation mix; at grid; FERC; Southeast        
-    
+            Electricity grid mix; Generation mix; at grid; FERC; Southeast
+
     Parameters:
         p_name (str): The original process name.
-        location (str): The location of the process, used to determine the 
+        location (str): The location of the process, used to determine the
                 region.
-    
+
     Returns:
         str: The renamed process name in ILCD format.
-    
+
     Example
-        In[1]:  "Electricity; at grid; generation mix - Avangrid Renewables, LLC 
+        In[1]:  "Electricity; at grid; generation mix - Avangrid Renewables, LLC
                 - Avangrid Renewables, LLC"
-        Out[2]: 'Electricity grid mix; Generation mix; at grid; Avangrid Renewables, 
+        Out[2]: 'Electricity grid mix; Generation mix; at grid; Avangrid Renewables,
                 LLC'
     """
     try:
         generation_mix_setting = (
-            "Residual generation mix" 
-            if "residual" in p_name.lower() 
+            "Residual generation mix"
+            if "residual" in p_name.lower()
             else "Generation mix"
         )
     except Exception as e:
@@ -342,11 +344,11 @@ def rename_generation_mix(p_name, location):
         generation_mix_setting = "Generation mix"
 
     if location is None:
-        region = "unspecified region"  
+        region = "unspecified region"
     else:
         region = location
 
-    try:    
+    try:
         new_n = (
             f"Electricity grid mix; {generation_mix_setting}; at grid; {region}"
         )
@@ -355,21 +357,22 @@ def rename_generation_mix(p_name, location):
             f"Error renaming process: {p_name} - maintaining original name."
         )
         new_n = p_name
-    
-    return new_n  
+
+    return new_n
+
 
 def rename_coal_processes(p_name, location):
     """
- 	This method renames coal extraction and processing processes to follow the 
+ 	This method renames coal extraction and processing processes to follow the
     ILCD naming convention. The main elements in the final name are:
-        * Fuel name - the type of coal (e.g., bituminous coal, subbituminous coal, 
+        * Fuel name - the type of coal (e.g., bituminous coal, subbituminous coal,
                     lignite coal, anthracite coal)
-        * Treatment received - the type of treatment received (e.g., extraction, 
+        * Treatment received - the type of treatment received (e.g., extraction,
                     extraction and processing)
         * Production route - the production route (e.g., beneficiation, mining)
-        * Location - the location of the process - retrieved from the process 
+        * Location - the location of the process - retrieved from the process
                     location attribute
-    
+
     Final name format:
         {Fuel name}; {treatment received}; {production route}; {location}
         Example:
@@ -378,16 +381,16 @@ def rename_coal_processes(p_name, location):
     Parameters:
         p_name (str): The original process name.
         location (str): The location of the process, used to determine the region.
-    
+
     Returns:
         str: The renamed process name in ILCD format.
-    
+
     Note - this method was developed using GenAI
-    
+
     Example:
-        In[1]:  'coal extraction and processing - West/Northwest, SUB, Underground 
+        In[1]:  'coal extraction and processing - West/Northwest, SUB, Underground
                 - West/Northwest'
-        Out[2]: 'Subbituminous coal; extraction and processing; Underground mining; 
+        Out[2]: 'Subbituminous coal; extraction and processing; Underground mining;
                 West/Northwest'
     """
     coal_types = {
@@ -413,14 +416,14 @@ def rename_coal_processes(p_name, location):
         raise ValueError(
             f"Unexpected coal process-name format: {p_name!r}"
         )
-    
+
     activity, attributes = parts
 
     attribute_parts = [
         value.strip()
         for value in attributes.split(",")
         if value.strip()
-    ]   
+    ]
 
     if len(attribute_parts) < 3:
         raise ValueError(
@@ -459,14 +462,15 @@ def rename_coal_processes(p_name, location):
 
     return new_n
 
+
 def rename_coal_transport_processes(p_name, location):
     """
-    This method renames coal transport processes to follow the ILCD 
+    This method renames coal transport processes to follow the ILCD
     naming convention. The main elements in the final name are:
         * Production route - the transport mode (e.g., rail, truck, barge)
-        * Location - the location of the process - retrieved from the process 
+        * Location - the location of the process - retrieved from the process
                     location attribute
-    
+
     Final name format:
         coal; transport; {production route}; {location}
         Example:
@@ -474,9 +478,9 @@ def rename_coal_transport_processes(p_name, location):
 
     Parameters:
         p_name (str): The original process name.
-        location (str): The location of the process, used to determine the 
+        location (str): The location of the process, used to determine the
                         region.
-    
+
     Returns:
         str: The renamed process name in ILCD format.
 
@@ -513,33 +517,34 @@ def rename_coal_transport_processes(p_name, location):
 
     return new_n
 
+
 def rename_petroleum_production(p_name, location):
     """
-    This method renames petroleum extraction and processing processes to follow 
+    This method renames petroleum extraction and processing processes to follow
     the ILCD naming convention. The main elements in the final name are:
-        * Fuel name - the type of petroleum fuel (e.g., distillate fuel oil, 
+        * Fuel name - the type of petroleum fuel (e.g., distillate fuel oil,
                     residual fuel oil)
-        * Treatment received - the type of treatment received (e.g., extraction 
+        * Treatment received - the type of treatment received (e.g., extraction
                     and processing)
-        * Production route - the production route (e.g., petroleum production, 
+        * Production route - the production route (e.g., petroleum production,
                     PADD {number})
-        * Location - the location of the process - retrieved from the process 
+        * Location - the location of the process - retrieved from the process
                     location attribute
-    
+
     Final name format:
         {Fuel name}; {treatment received}; {production route}; {location}
-    
+
     Parameters:
         p_name (str): The original process name.
         location (str): The location of the process, used to determine the region.
-    
+
     Returns:
         str: The renamed process name in ILCD format.
-    
+
     Example:
-        In[1]:  'petroleum extraction and processing - DFO PADD 3 - United States 
+        In[1]:  'petroleum extraction and processing - DFO PADD 3 - United States
                 of America (the)'
-        Out[2]: 'Distillate fuel oil; extraction and processing; Petroleum production, 
+        Out[2]: 'Distillate fuel oil; extraction and processing; Petroleum production,
                 PADD 3; United States'
     """
     fuel_types = {
@@ -599,26 +604,27 @@ def rename_petroleum_production(p_name, location):
 
     return new_n
 
+
 def rename_nuclear_production(p_name, location):
     """
-    This method renames nuclear fuel extraction, processing, and transport 
-    processes to follow the ILCD naming convention. The main element to be 
+    This method renames nuclear fuel extraction, processing, and transport
+    processes to follow the ILCD naming convention. The main element to be
     retrieved in order to rename the process is the location of the process.
 
     Final name format:
         Nuclear fuel; extraction, processing, and transport; {location}
         Example:
-            Nuclear fuel; extraction, processing, and transport; United States  
-    
+            Nuclear fuel; extraction, processing, and transport; United States
+
     Parameters:
         p_name (str): The original process name.
-        location (str): The location of the process, used to determine 
-            the region.  
+        location (str): The location of the process, used to determine
+            the region.
     Returns:
         str: The renamed process name in ILCD format.
 
     Example:
-        In[1]:  'nuclear fuel extraction, processing, and transport - United 
+        In[1]:  'nuclear fuel extraction, processing, and transport - United
                 States of America (the)'
         Out[2]: 'Nuclear fuel; extraction, processing, and transport; United States'
     """
@@ -638,39 +644,40 @@ def rename_nuclear_production(p_name, location):
 
     return new_n
 
+
 def rename_plant_construction(p_name, location):
     """
-    This method renames power plant construction processes to follow the ILCD 
-    naming convention. plants_map is a dictionary that maps plant construction 
+    This method renames power plant construction processes to follow the ILCD
+    naming convention. plants_map is a dictionary that maps plant construction
     codes to their corresponding plant types and specifications.
-    
+
     The main elements in the final name are:
-        * Type of power plant - the type of power plant (e.g., Natural gas, Coal, 
+        * Type of power plant - the type of power plant (e.g., Natural gas, Coal,
             Oil, Solar, Wind, Nuclear, Hydroelectric)
-        * Plant specification - the specification of the power plant (e.g., 
+        * Plant specification - the specification of the power plant (e.g.,
             combined cycle, photovoltaic)
         * Capacity - the capacity of the power plant (e.g., 50 MW)
-        * Operator - the operator of the power plant (e.g., Arizona public service 
+        * Operator - the operator of the power plant (e.g., Arizona public service
             company)
-    
+
     Final name format:
-        {Type of power plant}; power plant construction; {plant specification}; 
+        {Type of power plant}; power plant construction; {plant specification};
             {capacity}; {operator}
         Example:
-            Natural gas; power plant construction; combined cycle; 50 MW; 
+            Natural gas; power plant construction; combined cycle; 50 MW;
                 Arizona public service company
-    
+
     Parameters:
         p_name (str): The original process name.
         location (str): The location of the process, used to determine the operator.
-    
+
     Returns:
         str: The renamed process name in ILCD format.
 
     Example:
-        In[1]:  'power plant construction - coal_const - Dominion Energy South 
+        In[1]:  'power plant construction - coal_const - Dominion Energy South
                 Carolina, Inc. - Dominion Energy South Carolina, Inc.'
-        Out[2]: 'Coal; power plant construction; unspecified; Dominion Energy 
+        Out[2]: 'Coal; power plant construction; unspecified; Dominion Energy
                 South Carolina, Inc.'
     """
 
@@ -725,7 +732,7 @@ def rename_plant_construction(p_name, location):
     try:
         new_n = (
             f"{plant_type} power plant construction; {plant_specification}; {location}"
-        )    
+        )
     except Exception as e:
         logging.error(
             f"Error renaming process: {p_name} - maintaining original name."
@@ -734,21 +741,22 @@ def rename_plant_construction(p_name, location):
 
     return new_n
 
+
 def rename_natural_gas_processes(p_name, location):
     """
-    This method renames natural gas extraction, processing, and transport 
-    processes to follow the ILCD naming convention. The main elements in the final 
+    This method renames natural gas extraction, processing, and transport
+    processes to follow the ILCD naming convention. The main elements in the final
     name are:
-        * delivery region - the location of the process - retrieved from the process 
+        * delivery region - the location of the process - retrieved from the process
                 location attribute
     Final name format:
         Natural gas; Extraction, processing, and transport; {delivery region}
         Example:
             Natural gas; Extraction, processing, and transport; Midwest
-    
+
     Parameters:
         p_name (str): The original process name.
-        location (str): The location of the process, used to determine the 
+        location (str): The location of the process, used to determine the
             delivery region.
     Returns:
         str: The renamed process name in ILCD format.
