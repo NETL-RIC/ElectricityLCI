@@ -811,7 +811,7 @@ def run_post_processes(json_path=None):
     Notes
     -----
     There is no easy way of editing files archived in a zip and no
-    easy way of remove files from a zip without just creating a new zip,
+    easy way to remove files from a zip without just creating a new zip,
     so that's what's done here.
 
     1.  There should be only one instance of each .json file;
@@ -826,6 +826,8 @@ def run_post_processes(json_path=None):
         https://github.com/NETL-RIC/ElectricityLCI/issues/293
     6.  Create product systems for select processes (user, consumption mixes);
         now includes residual mixes (if configured in model specifications)
+    8.  Add residual mix processes and product systems
+    7.  Rename processes using ILCD naming schema (if requested)
 
     If you have JSON-LD without residual mixes that you want to add residual
     mixes (and product systems) to, follow these steps:
@@ -853,7 +855,7 @@ def run_post_processes(json_path=None):
 
     # HOTFIX: clean JSON after residual mix processes [260107; TWD]
     add_residual_mixes(json_path)  # skipped if not configured
-    clean_json(json_path, config.model_specs.use_ilcd)
+    clean_json(file_path=json_path, use_ilcd_names=config.model_specs.use_ilcd)
     build_product_systems(
         file_path=json_path,
         elci_config=config.model_specs.model_name,
