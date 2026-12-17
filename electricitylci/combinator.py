@@ -13,7 +13,7 @@ import numpy as np
 from electricitylci.globals import output_dir
 from electricitylci.model_config import model_specs
 from electricitylci.eia860_facilities import eia860_balancing_authority
-from electricitylci.generation import add_temporal_correlation_score
+from electricitylci.dqi import add_temporal_correlation_score
 from electricitylci.utils import read_ba_codes
 import fedelemflowlist as fedefl
 
@@ -29,7 +29,7 @@ nuclear fuel cycle), and maps emissions based on the Federal LCA Commons
 Elementary Flow List in order to provide life cycle inventory.
 
 Last edited:
-    2025-03-09
+    2026-12-16
 """
 __all__ = [
     "BA_CODES",
