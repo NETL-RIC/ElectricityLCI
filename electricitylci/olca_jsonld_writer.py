@@ -35,6 +35,7 @@ from electricitylci.globals import paths
 from electricitylci.globals import ELCI_VERSION as VERSION
 from electricitylci.utils import check_output_dir
 from electricitylci.utils import read_ba_codes
+from electricitylci import ilcd_naming
 
 
 ##############################################################################
@@ -59,7 +60,8 @@ References:
 
 Changelog (since v2.0):
 
-    -   [16.12.17] New olca_unit method and minor fixes.
+    -   [26.12.17] Merge with new ILCD naming.
+    -   [26.12.16] New olca_unit method and minor fixes.
     -   [26.03.27] Skip existing product systems.
     -   [26.03.19] Fix location name and code finder & set IMP to GLO.
     -   [26.03.19] Add LCI_Method description correction to clean_json.
@@ -367,7 +369,7 @@ def check_exchanges(p_list):
                 ))
 
 
-def clean_json(file_path):
+def clean_json(file_path, use_ilcd_names=False):
     """Perform the following clean-up steps on JSON-LD.
 
     1.  Remove zero-valued product flows from processes.
@@ -379,11 +381,15 @@ def clean_json(file_path):
     6.  Fix compartment for two product flows: 'Light fuel oil' and
         'Ammonium nitrate' from the coal model.
     7.  Fix inventory method description for C2G and G2G processes.
+    8.  Update process names to follow ILCD naming convention
 
     Parameters
     ----------
     file_path : str
         A file path to an existing JSON-LD zip archive.
+    use_ilcd_names : bool, optional
+        Whether to rename processes using ILCD naming standard.
+        Defaults to false.
     """
     try:
         data = _read_jsonld(file_path, _root_entity_dict())
@@ -397,6 +403,19 @@ def clean_json(file_path):
         # https://github.com/NETL-RIC/ElectricityLCI/issues/217
         e_list = []
         for p in data["Process"]['objs']:
+            if use_ilcd_names:
+                # update names
+                p.name = ilcd_naming.apply_ilcd_naming(p.name, p.location.name)
+                # update names of product systems
+                p_names = {
+                    p.id:p.name
+                    for p in data["Process"]['objs']
+                }
+                for ps in data["ProductSystem"]['objs']:
+                    p_ref = ps.ref_process
+                    if p_ref and p_ref.id in p_names.keys():
+                        ps.name = p_names[p_ref.id]
+
             # Issue #328; check if unit processes are C2G or G2G [260319;TWD]
             has_provider = False
 
