@@ -71,12 +71,17 @@ class Config(BaseModel):
     )
 
     model_name: str = Field(..., description="The chosen model name (e.g., 'ELCI_1')")
-    electricity_lci_target_year: int
-    regional_aggregation: str
-    egrid_year: int
-    eia_gen_year: int
-    replace_egrid: bool
-    coal_model_year: int
+    run_stamp: str = Field(
+        default_factory=lambda: datetime.datetime.now().strftime(
+            "%Y%m%d_%H%M%S")
+    )
+    electricity_lci_target_year: int = 2026
+    regional_aggregation: str = 'BA'
+    egrid_year: int = 2023
+    eia_gen_year: int = 2023
+    replace_egrid: bool = True
+    coal_model_year: int = 2023
+    ng_model_year: int = 2020
 
     epa_api_key: Optional[str] = Field(default=None, alias="epa_cam_api")
     edx_api_key: Optional[str] = Field(default=None, alias="edx_api")
@@ -84,10 +89,10 @@ class Config(BaseModel):
     use_eia_bulk_zip: bool = False
     bypass_bulk_vintage: bool = False
 
-    include_renewable_generation: bool
-    renewable_vintage: int
-    include_netl_water: bool
-    include_upstream_processes: bool
+    include_renewable_generation: bool = True
+    renewable_vintage: int = 2020
+    include_netl_water: bool = False
+    include_upstream_processes: bool = True
     inventories_of_interest: Dict[str, Any] = Field(default_factory=dict)
     stewicombo_file: Optional[str] = None
     energyfutures_year: int = Field(
@@ -118,13 +123,20 @@ class Config(BaseModel):
     output_residual_mix: bool = False
     rem_weight_method: str = ""
     neg_rem_method: str = ""
-    ng_model_year: int
-    namestr: Optional[str] = None
+    namestr_override: Path | None = None
+    output_dir: Path = Field(default_factory=output_dir)
 
     @property
     def inventories(self) -> List[str]:
         """Returns a list of inventory names derived from inventories_of_interest."""
         return list(self.inventories_of_interest.keys())
+
+    @property
+    def namestr(self) -> Path:
+        if self.namestr_override is not None:
+            return str(Path(self.namestr_override))
+        output_name = f"{self.model_name}_jsonld_{self.run_stamp}.zip"
+        return str(Path(self.output_dir) / output_name)
 
     @model_validator(mode="after")
     def validate_model_specs(self) -> "Config":
@@ -246,12 +258,6 @@ class Config(BaseModel):
 
         with resource_path.open("r", encoding="utf-8") as f:
             specs = yaml.safe_load(f)
-
-        # Automatically generate default output namestr if not present
-        timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-        if "namestr" not in specs or not specs["namestr"]:
-            output_name = f"{model_name}_jsonld_{timestamp}.zip"
-            specs["namestr"] = str(Path(output_dir) / output_name)
 
         specs["model_name"] = model_name
         return cls(**specs)
