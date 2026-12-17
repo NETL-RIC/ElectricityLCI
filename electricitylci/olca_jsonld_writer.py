@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 import uuid
 from zipfile import ZipFile
 
@@ -35,7 +36,7 @@ from electricitylci.globals import paths
 from electricitylci.globals import ELCI_VERSION as VERSION
 from electricitylci.utils import check_output_dir
 from electricitylci.utils import read_ba_codes
-from electricitylci import ilcd_naming
+from electricitylci.ilcd_naming import apply_ilcd_naming
 
 
 ##############################################################################
@@ -398,15 +399,18 @@ def clean_json(file_path, use_ilcd_names=False):
     else:
         logging.info("Cleaning JSON-LD")
 
-        # Pull flows from each process's exchange list; remove zero product
-        # flows along the way.
+        # Iterate over processes, updating their names to ILCD format,
+        # pulling flows from each process's exchange list, removing zero
+        # product flows along the way.
         # https://github.com/NETL-RIC/ElectricityLCI/issues/217
         e_list = []
         for p in data["Process"]['objs']:
             if use_ilcd_names:
-                # update names
-                p.name = ilcd_naming.apply_ilcd_naming(p.name, p.location.name)
-                # update names of product systems
+                logging.info(f"Applying ILCD naming to '{p.name}'...")
+                p.name = apply_ilcd_naming(p.name, p.location.name)
+                logging.info(f"... renamed as, '{p.name}'")
+
+                # Update names of product systems.
                 p_names = {
                     p.id:p.name
                     for p in data["Process"]['objs']
@@ -515,6 +519,7 @@ def clean_json(file_path, use_ilcd_names=False):
 
             # Loop through exchanges a second time and re-number their
             # internal IDs to a consecutive order.
+            logging.debug("Correcting internal exchange IDs...")
             p.last_internal_id = 0
             for e in p.exchanges:
                 p.last_internal_id += 1
@@ -538,6 +543,7 @@ def clean_json(file_path, use_ilcd_names=False):
                 logging.warning("You should not be here")
 
         # Overwrite
+        logging.info("Done cleaning; saving to JSON-LD")
         _save_to_json(file_path, data)
 
 
@@ -2703,6 +2709,10 @@ def _root_entity_dict():
 def _save_to_json(json_file, e_dict):
     """Write an entity dictionary to JSON-LD format.
 
+    Notably removes untracked flows (i.e., flow objects that are not referenced
+    in an exchange, see :func:`_rm_untracked_flows`) from JSON-LD to reduce its
+    file size.
+
     Parameters
     ----------
     json_file : str
@@ -2712,55 +2722,82 @@ def _save_to_json(json_file, e_dict):
         (e.g., 'Actor' and 'Flow') and the values are dictionaries
         containing lists of olca-schema objects (objs) and their universally
         unique identifiers (ids).
+
+    Notes
+    -----
+    Added new error handling to failed Zip writer.
+    Now writes to temporary file, which replaces original ZIP if successful.
     """
+    parent_dir = os.path.dirname(json_file)
+    if not check_output_dir(parent_dir):
+        raise OSError(
+            f"Cannot write JSON-LD to {parent_dir}; check your permissions!")
+
     logging.info("Looking for %s" % os.path.basename(json_file))
-    try:
+    if os.path.isfile(json_file) and os.path.getsize(json_file) > 0:
         # Grab UUIDs and class objs from existing JSON-LD
         logging.info("Found existing data in JSON-LD")
         c_data = _read_jsonld(json_file, _root_entity_dict())
-    except OSError:
-        logging.info("No existing JSON-LD found")
-        c_data = _root_entity_dict()
-    else:
         logging.info("Successfully read data from previous JSON-LD")
-        logging.info("Removing old archive file")
-        os.remove(json_file)
-    finally:
-        # Update current data (c_data) with new (e_dict).
-        # If JSON-LD exists, then current data are those UUIDs and class
-        # objects from the file; otherwise, the current data is empty.
-        e_dict = _update_data(c_data, e_dict)
-        # Remove untracked flows; primarily to reduce database size.
-        e_dict = _rm_untracked_flows(e_dict)
+    else:
+        logging.info("No exiting JSON-LD found")
+        c_data = _root_entity_dict()
 
-    logging.info("Writing to %s" % os.path.basename(json_file))
-    with zipio.ZipWriter(json_file) as writer:
-        for k in e_dict.keys():
-            logging.info("Writing %d %s" % (len(e_dict[k]['ids']), k))
-            if k == "Flow":
-                # FEDEFL flows are not added as objects, write them separately
-                # using fedelmflowlist.write_jsonld() [20240911; BY]
-                # NOTE: calls `Writer._write_flows` in fedelemflowlist.jsonld,
-                # which sets the last updated timestamp to .now() and will
-                # always show up as a change when comparing two JSON-LD files.
-                flowlist = fedelemflowlist.get_flows()
-                flows = flowlist[flowlist['Flow UUID'].isin(e_dict[k]['ids'])]
-                fedelemflowlist.write_jsonld(flows, path=None, zw=writer)
+    # Update current data (c_data) with new (e_dict).
+    # If JSON-LD exists, then current data are those UUIDs and class
+    # objects from the file; otherwise, the current data is empty.
+    e_dict = _update_data(c_data, e_dict)
+    # Remove untracked flows; primarily to reduce database size.
+    e_dict = _rm_untracked_flows(e_dict)
 
-            for k_obj in e_dict[k]['objs']:
-                # Last chance to fix Ref's and it's not perfect.
-                if isinstance(k_obj, o.Ref):
-                    logging.warning("Found Ref object in JSON-LD writer!")
-                    logging.debug("%s Ref (%s)" % (k, k_obj.id))
-                    k_type = k_obj.ref_type.value
-                    k_dict = k_obj.to_dict()
-                    k_obj = e_dict[k_type]['class'].from_dict(k_dict)
+    json_stem = os.path.splitext(os.path.basename(json_file))[0]
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{json_stem}_",
+        suffix=".zip.tmp",
+        dir=parent_dir
+    )
+    os.close(fd)
 
-                if k == "Flow" and k_obj.id in flows['Flow UUID'].values:
-                    # all FEDEFL flows written above
-                    continue
-                logging.debug("Writing %s entity (%s)" % (k, k_obj.id))
-                writer.write(k_obj)
+    # Write to a temporary file; if successful, replace old JSON-LD w/ temp.
+    logging.info("Writing to %s" % os.path.basename(tmp_path))
+    try:
+        with zipio.ZipWriter(tmp_path) as writer:
+            fedefl_flow_ids: set[str] = set()
+            for k, entity_group in e_dict.items():
+                logging.info("Writing %d %s" % (len(entity_group['ids']), k))
+                if k == "Flow":
+                    # FEDEFL flows are not added as objects,
+                    # write them separately using
+                    # fedelmflowlist.write_jsonld() [20240911; BY]
+                    # NOTE: calls `Writer._write_flows` in
+                    # fedelemflowlist.jsonld, which sets the last updated
+                    # timestamp to .now() and will always show up as a change
+                    # when comparing two JSON-LD files!
+                    flowlist = fedelemflowlist.get_flows()
+                    flows = flowlist[flowlist['Flow UUID'].isin(entity_group['ids'])]
+                    fedefl_flow_ids = set(flows["Flow UUID"].astype(str))
+                    fedelemflowlist.write_jsonld(flows, path=None, zw=writer)
+
+                for k_obj in entity_group['objs']:
+                    # Last chance to fix Ref's and it's not perfect.
+                    if isinstance(k_obj, o.Ref):
+                        logging.warning("Found Ref object in JSON-LD writer!")
+                        logging.debug("%s Ref (%s)" % (k, k_obj.id))
+                        k_type = k_obj.ref_type.value
+                        k_dict = k_obj.to_dict()
+                        k_obj = e_dict[k_type]['class'].from_dict(k_dict)
+
+                    if k == "Flow" and str(k_obj.id) in fedefl_flow_ids:
+                        # all FEDEFL flows written above
+                        continue
+                    logging.debug("Writing %s entity (%s)" % (k, k_obj.id))
+                    writer.write(k_obj)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+    else:
+        os.replace(tmp_path, json_file)
 
 
 def _source(src_data, dict_s):
