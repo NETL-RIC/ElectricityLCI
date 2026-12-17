@@ -10,7 +10,12 @@ __doc__ = """
 
 Changelog
 ---------
-TODO: Link up the process dictionary to the JSON-LD writer.
+TODO: resume residual mix process handling.
+
+2026-12-17:
+-   Link up to the JSON-LD writer.
+-   Begin residual mix handling (paused)
+-   Add JSON cleanup post-process.
 
 2026-12-16:
 -   Implemented upstream process dictionary writer.
@@ -47,6 +52,8 @@ from electricitylci.globals import COAL_TRANSPORT_MODES
 from electricitylci.globals import COAL_TYPE_CODES
 from electricitylci.globals import ELCI_VERSION
 from electricitylci.globals import GH_URL
+from electricitylci.globals import NREL_REC_URL
+from electricitylci.olca_jsonld_writer import clean_json
 from electricitylci.olca_jsonld_writer import olca_unit
 from electricitylci.olca_jsonld_writer import write as write_olca_jsonld
 from electricitylci.utils import convert_factor
@@ -595,6 +602,44 @@ class ModelManager:
 
         return doc
 
+    def _build_residual_mix_description(self) -> str:
+        """Assemble the residual mix methodology note from model configuration."""
+        gen_year = getattr(self.config, "eia_gen_year", "")
+        weight_method = getattr(self.config, "rem_weight_method", None)
+        neg_method = getattr(self.config, "neg_rem_method", None)
+
+        parts = [
+            "Electricity generation mixes updated to reflect residual grid "
+            "mix based on NLR's Status and Trends in the Voluntary Market "
+            f"for sales in year {gen_year} ({NREL_REC_URL})."
+        ]
+
+        if weight_method == "count":
+            parts.append(
+                "The balancing authority residual mix is based on a facility "
+                "count weighting method of state-level REC sales where excess REC"
+            )
+        elif weight_method == "gen":
+            parts.append(
+                "The balancing authority residual mix is based on a weighting "
+                "method of facility-level generation using state-level REC sales "
+                "where excess REC"
+            )
+
+        if neg_method == "zero":
+            parts.append(
+                "generation amounts (MWh) are ignored (i.e., assumed zero; "
+                "accounts for all available renewable generation)."
+            )
+        elif neg_method == "keep":
+            parts.append(
+                "generation amounts (MWh) are subtracted from non-renewable "
+                "sources, assuming that some renewable energy may be provided from "
+                "a non-renewable fuel category (e.g., mixed/other fuels)."
+            )
+
+        return " ".join(parts)
+
     def _exchange_table_creation_output(self, data: pd.Series) -> dict:
         """Create an openLCA-schema formatted exchange dictionary."""
         # Issue 296 - changes to get data quality scores into final dicts.
@@ -1051,6 +1096,16 @@ class ModelManager:
             )
         return Path(raw_name)
 
+    def _resolve_rem_output_csv(self):
+        """Return the file path to the optional residual electricity mix CSV."""
+        out_name = (
+            f"res-mix_{self.config.eia_gen_year}"
+            f"_rec-{self.config.neg_rem_method}"
+            f"_agg-{self.config.rem_weight_method}.csv"
+        )
+        out_dir = self.data.get_output_dir()
+        return out_dir / out_name
+
     def _summarize_upstream_flows(self,
                                   merged: pd.DataFrame,
                                   ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
@@ -1142,6 +1197,25 @@ class ModelManager:
     # \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
     # Class Public Methods
     # ////////////////////////////////////////////////////////////////////////
+    def add_residual_mixes(self,
+                           json_path: Path | str | None = None,
+                           ) -> None:
+        """Generate residual mix data and append ``_residual_mix`` processes to JSON-LD."""
+        if not bool(getattr(self.config, "add_residual_mix", False)):
+            self.logger.info("Residual mix processes are not created.")
+            return
+
+        rem_text = self._build_residual_mix_description()
+        output_csv = self._resolve_rem_output_csv()
+        rem_df = self.data.get_rem(to_save=output_csv)
+
+        target_path = self._resolve_jsonld_output_path(json_path)
+        if json_path is not None:
+            self.logger.info("Adding residual processes to %s", target_path)
+
+        # TODO: create this method.
+        self.build_residual_processes(target_path, rem_df, rem_text)
+
     def build_coal_transport_lci(self,
                              year: int | None = None,
                              eia_year: int | None = None,
@@ -1369,6 +1443,35 @@ class ModelManager:
 
         return process_dict
 
+    def clean_json(self,
+                   file_path: Path | str | None = None,
+                   ) -> Path:
+        """Clean an openLCA JSON-LD zip archive in place via atomic replacement.
+
+        - Deduplicates zip entries
+        - Removes zero-amount quantitative reference exchanges
+        - Normalizes 'Heat input' elementary flow metadata
+        - Applies ILCD process naming when enabled
+        - Prunes unreferenced ``flows/*.json`` files
+
+        Parameters
+        ----------
+        file_path : str, None, optional
+            The JSON-LD file path. If not given, the Config class's ``namestr``
+            is used.
+
+        Returns
+        -------
+        Path
+            The JSON-LD file path that was cleaned.
+        """
+        target_zip = self._resolve_jsonld_output_path(file_path)
+        if not target_zip.exists():
+            raise FileNotFoundError(f"JSON-LD archive not found: {target_zip}")
+
+        clean_json(target_zip, self.config.use_ilcd)
+        return target_zip
+
     def generate_upstream_coal(self,
                                year: int | None = None,
                                eia_year: int | None = None,
@@ -1481,3 +1584,4 @@ if __name__ == '__main__':
     coal_df = mc.generate_upstream_coal()
     coal_dict = mc.build_upstream_process_dicts(coal_df)
     coal_dict = mc.write_process_dicts_to_jsonld(coal_dict, to_save=True)
+    mc.clean_json()
