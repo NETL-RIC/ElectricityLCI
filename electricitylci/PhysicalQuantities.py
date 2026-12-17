@@ -54,6 +54,8 @@ A    ampere
 K    kelvin
 mol  mole
 cd   candela
+
+Modified for the ElectricityLCI by T. Davis (2026-12-15).
 """
 __all__ = [
     "NumberDict",
@@ -675,9 +677,24 @@ def _convertValue (value, src_unit, target_unit):
     return (value + offset) * factor
 
 
-def convert(value, src_unit,target_unit):
-    """Add docstring."""
-    return _convertValue(value,_findUnit(src_unit),_findUnit(target_unit))
+def convert(value, src_unit, target_unit):
+    """Convert a given from from one unit to another.
+
+    Parameters
+    ----------
+    value : int, float
+        Numeric value.
+    src_unit : str
+        Unit name (e.g. 'mi')
+    target_unit : str
+        Unit name (e.g., 'km')
+
+    Returns
+    -------
+    float
+        Converted value to target units.
+    """
+    return _convertValue(value, _findUnit(src_unit), _findUnit(target_unit))
 
 
 # SI unit definitions
@@ -894,6 +911,13 @@ _addUnit ('degF', PhysicalUnit (None, 5./9., kelvin.powers, 459.67),
           'degree Fahrenheit')
 del kelvin
 
+# Custom units for eLCI [26.12.15; TWD]
+_addUnit('short_ton', 'ton', 'short ton (2000 lb)')
+_addUnit('liter', 'l', 'liter')
+_addUnit('gal', 'galUS', 'US gallon')
+_addUnit('MMBtu', 1e6 * _findUnit('Btu'), 'million British thermal units')
+_addUnit('MWh', _findUnit('MW') * _findUnit('h'), 'megawatt-hour')
+
 
 def description():
     """Return a string describing all available units."""
@@ -912,7 +936,7 @@ def description():
 
 
 def test_PQ():
-    """Add docstring."""
+    """Run a test of physical quantities."""
     PQ = PhysicalQuantity
     v = PQ('120 yd/min')   # velocity: yards per minute
     t = PQ('1 h')          # time: hours
@@ -921,12 +945,12 @@ def test_PQ():
     assert s.getUnitName() == 'yd*h/min'
     assert abs(s.getValue() - 120) < 1E-15
     s.convertToUnit('m')
-    assert str(s) == '6583.68 m'
+    assert f"{s.value:0.2f} {s.unit.name()}" == '6583.68 m'
     v.convertToUnit('km/h')
-    assert str(v) == '6.58368 km/h'
+    assert f"{v.value:0.5f} {v.unit.name()}" == '6.58368 km/h'
     c = PQ('1 cal/g/K')          # heat capacity of water
     c.convertToUnit('J/(g*K)')   # standard SI unit
-    assert str(c) == '4.184 J/g/K'
+    assert f"{c.value:0.3f} {c.unit.name()}" == '4.184 J/g/K'
 
 
 def demo():

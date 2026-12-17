@@ -28,6 +28,7 @@ from electricitylci.globals import API_SLEEP
 from electricitylci.globals import CAM_API_URL
 from electricitylci.globals import NREL_REC_URL
 from electricitylci.globals import COAL_BASIN_CODES
+import electricitylci.PhysicalQuantities as pq
 
 
 ##############################################################################
@@ -36,9 +37,10 @@ from electricitylci.globals import COAL_BASIN_CODES
 __doc__ = """Small utility functions for use throughout the repository.
 
 Last updated:
-    2026-12-08
+    2026-12-15
 
 Changelog:
+    -   [26.12.15]: Introduce unit factors and convert factor method
     -   [26.12.08]: Incorporate read_spreadsheet_ml fix (Iss230)
     -   [26.11.24]: New BA abbr list getter
     -   [26.11.18]: Fix the return in a finally block
@@ -66,6 +68,7 @@ __all__ = [
     "check_api",
     "check_output_dir",
     "clean_data_store",
+    "convert_factor",
     "create_ba_region_map",
     "decode_str",
     "download",
@@ -95,6 +98,22 @@ __all__ = [
     "set_dir",
     "write_csv_to_output",
 ]
+
+##############################################################################
+# GLOBALS
+##############################################################################
+UNIT_FACTORS = {
+    ("Btu", "W*h"): float(pq.convert(1.0, 'Btu', 'W*h')),
+    ("mi", "km"): float(pq.convert(1.0, 'mi', 'km')),
+    ("short_ton", "kg"): float(pq.convert(1.0, 'short_ton', 'kg')),
+    ("short_ton", "lb"): float(pq.convert(1.0, 'short_ton', 'lb')),
+    ("lb", "kg"): float(pq.convert(1.0, 'lb', 'kg')),
+    ("MMBtu", "MJ"): float(pq.convert(1.0, 'MMBtu', 'MJ')),
+    ("gal", "liter"): float(pq.convert(1.0, 'gal', 'l')),
+    ("MWh", "MMBtu"): float(pq.convert(1.0, 'MWh', 'MMBtu')),
+    ("short_ton*mi", "kg*km"): float(pq.convert(1.0, 'short_ton*mi', 'kg*km')),
+}
+'''dict : Pre-evaluated unit conversions used throughout eLCI.'''
 
 
 ##############################################################################
@@ -774,6 +793,14 @@ def clean_data_store():
         elif k == 'fedelemflowlist' and incl_fedefl:
             _process_files(ds[k]['files'], incl_year, year)
             _process_folders(ds[k]['path'])
+
+
+def convert_factor(from_unit: str, to_unit: str) -> float:
+    """Return a cached scalar multiplier from ``from_unit`` to ``to_unit``."""
+    key = (from_unit, to_unit)
+    if key not in UNIT_FACTORS:
+        UNIT_FACTORS[key] = float(pq.convert(1.0, from_unit, to_unit))
+    return UNIT_FACTORS[key]
 
 
 # TODO: Link this to read_ba_codes(); disconnected!
