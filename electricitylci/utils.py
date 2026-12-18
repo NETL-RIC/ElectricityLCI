@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 
 import requests
@@ -27,6 +28,7 @@ from electricitylci.globals import API_SLEEP
 from electricitylci.globals import CAM_API_URL
 from electricitylci.globals import NREL_REC_URL
 from electricitylci.globals import COAL_BASIN_CODES
+import electricitylci.PhysicalQuantities as pq
 
 
 ##############################################################################
@@ -35,9 +37,13 @@ from electricitylci.globals import COAL_BASIN_CODES
 __doc__ = """Small utility functions for use throughout the repository.
 
 Last updated:
-    2026-03-26
+    2026-12-15
 
 Changelog:
+    -   [26.12.15]: Introduce unit factors and convert factor method
+    -   [26.12.08]: Incorporate read_spreadsheet_ml fix (Iss230)
+    -   [26.11.24]: New BA abbr list getter
+    -   [26.11.18]: Fix the return in a finally block
     -   [26.03.26]: Fix long subfolder paths in archive background data
     -   [26.03.17]: Update stewi inventory years
     -   [26.02.10]: New filter out zero helper function
@@ -62,6 +68,7 @@ __all__ = [
     "check_api",
     "check_output_dir",
     "clean_data_store",
+    "convert_factor",
     "create_ba_region_map",
     "decode_str",
     "download",
@@ -71,6 +78,7 @@ __all__ = [
     "find_file_in_folder",
     "find_upstream_location",
     "find_worksheet_header_row",
+    "get_ba_abbr_list",
     "get_ba_map",
     "get_logger",
     "get_nrel_rec",
@@ -85,10 +93,27 @@ __all__ = [
     "read_from_api",
     "read_json",
     "read_log_file",
+    "read_spreadsheet_ml",
     "rollover_logger",
     "set_dir",
     "write_csv_to_output",
 ]
+
+##############################################################################
+# GLOBALS
+##############################################################################
+UNIT_FACTORS = {
+    ("Btu", "W*h"): float(pq.convert(1.0, 'Btu', 'W*h')),
+    ("mi", "km"): float(pq.convert(1.0, 'mi', 'km')),
+    ("short_ton", "kg"): float(pq.convert(1.0, 'short_ton', 'kg')),
+    ("short_ton", "lb"): float(pq.convert(1.0, 'short_ton', 'lb')),
+    ("lb", "kg"): float(pq.convert(1.0, 'lb', 'kg')),
+    ("MMBtu", "MJ"): float(pq.convert(1.0, 'MMBtu', 'MJ')),
+    ("gal", "liter"): float(pq.convert(1.0, 'gal', 'l')),
+    ("MWh", "MMBtu"): float(pq.convert(1.0, 'MWh', 'MMBtu')),
+    ("short_ton*mi", "kg*km"): float(pq.convert(1.0, 'short_ton*mi', 'kg*km')),
+}
+'''dict : Pre-evaluated unit conversions used throughout eLCI.'''
 
 
 ##############################################################################
@@ -770,6 +795,14 @@ def clean_data_store():
             _process_folders(ds[k]['path'])
 
 
+def convert_factor(from_unit: str, to_unit: str) -> float:
+    """Return a cached scalar multiplier from ``from_unit`` to ``to_unit``."""
+    key = (from_unit, to_unit)
+    if key not in UNIT_FACTORS:
+        UNIT_FACTORS[key] = float(pq.convert(1.0, from_unit, to_unit))
+    return UNIT_FACTORS[key]
+
+
 # TODO: Link this to read_ba_codes(); disconnected!
 def create_ba_region_map(match_fn="BA code match.csv",
                          region_col="ferc_region"):
@@ -1028,8 +1061,7 @@ def download_edx(resource_id, api_key, output_dir):
             logging.debug("Response:", response.json())
         except Exception:
             logging.debug("Non-JSON response:", response.text)
-        finally:
-            return (False, None)
+        return (False, None)
 
 
 def download_unzip(url, unzip_path):
@@ -1174,7 +1206,7 @@ def find_file_in_folder(folder_path, file_pattern_match, return_name=True):
     >>> import os
     >>> from electricitylci.globals import paths
     >>> my_dir = os.path.join(paths.local_folder, 'f923_2016')
-    >>> find_file_in_folder(my_dir, ['2_3_4_5', 'csv'])
+    >>> find_file_in_folder(my_dir, ['2_3_4_5', 'csv'], True)
     (
       '~/electricitylci/f923_2016/                                 \
        EIA923_Schedules_2_3_4_5_M_12_2016_Final_Revision_page_1.csv',
@@ -1335,6 +1367,15 @@ def find_worksheet_header_row(workbook, worksheet, keywords, num_rows_to_scan):
         logging.error("Unexpected error, %s" % str(e))
 
     return  header_row_index
+
+
+def get_ba_abbr_list(keep_hawaii=False):
+    """Helper method to return list of balancing authority short codes with or without HECO."""
+    ba_map = get_ba_map()
+    ba_list = sorted(list(ba_map.values()))
+    if not keep_hawaii:
+        ba_list = [x for x in ba_list if x != 'HECO']
+    return ba_list
 
 
 def get_ba_map():
@@ -2115,6 +2156,78 @@ def read_log_file(idx=1):
         pass
 
     return df
+
+
+def read_spreadsheet_ml(path, sheet_name, skiprows=0):
+    """Parse Excel 2003 XML Spreadsheet (SpreadsheetML) format.
+
+    EIA distributes some workbooks with a .xls extension that are actually
+    SpreadsheetML (XML), which xlrd >= 2.0 and openpyxl both reject.
+
+    Parameters
+    ----------
+    path : str, Path
+        The file path to the XML spreadsheet file (e.g., coalpublic2021.xls)
+    sheet_name : str
+        The workbook's sheet name (e.g., 'Hist_Coal_Prod')
+    skip_rows : int, optional
+        The number of rows to skip in the worksheet before reading data.
+        Defaults to 0.
+
+    Returns
+    -------
+    pandas.DataFrame
+
+    Notes
+    -----
+    The [Iss230](https://github.com/NETL-RIC/ElectricityLCI/issues/230)
+    solution contributed by [Artur Donaldson](https://github.com/artur-donaldson-ocl).
+    """
+    SS = 'urn:schemas-microsoft-com:office:spreadsheet'
+    tree = ET.parse(path)
+    root = tree.getroot()
+    target_ws = None
+    for ws in root.iter(f'{{{SS}}}Worksheet'):
+        if ws.get(f'{{{SS}}}Name') == sheet_name:
+            target_ws = ws
+            break
+    if target_ws is None:
+        raise ValueError(f"Sheet '{sheet_name}' not found in {path}")
+    table = target_ws.find(f'{{{SS}}}Table')
+    if table is None:
+        return pd.DataFrame()
+    raw_rows = []
+    for row_el in table.findall(f'{{{SS}}}Row'):
+        cells = []
+        col_pos = 0
+        for cell_el in row_el.findall(f'{{{SS}}}Cell'):
+            idx = cell_el.get(f'{{{SS}}}Index')
+            if idx is not None:
+                while len(cells) < int(idx) - 1:
+                    cells.append(None)
+                col_pos = int(idx) - 1
+            data_el = cell_el.find(f'{{{SS}}}Data')
+            if data_el is not None:
+                dtype = data_el.get(f'{{{SS}}}Type', 'String')
+                text = data_el.text
+                if dtype == 'Number' and text is not None:
+                    try:
+                        val = int(text) if '.' not in text else float(text)
+                    except ValueError:
+                        val = text
+                else:
+                    val = text
+                cells.append(val)
+            else:
+                cells.append(None)
+            col_pos += 1
+        raw_rows.append(cells)
+    raw_rows = raw_rows[skiprows:]
+    if not raw_rows:
+        return pd.DataFrame()
+    max_cols = max(len(r) for r in raw_rows)
+    raw_rows = [r + [None] * (max_cols - len(r)) for r in raw_rows]
+    return pd.DataFrame(raw_rows[1:], columns=raw_rows[0])
 
 
 def rollover_logger(logger):

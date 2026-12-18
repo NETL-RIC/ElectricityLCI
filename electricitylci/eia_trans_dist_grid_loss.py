@@ -19,9 +19,9 @@ from xlrd import XLRDError
 from electricitylci.globals import output_dir
 from electricitylci.globals import paths
 from electricitylci.globals import STATE_ABBREV
-from electricitylci.eia923_generation import build_generation_data
 from electricitylci.combinator import BA_CODES
 import electricitylci.model_config as config
+from electricitylci.eia923_generation import build_generation_data
 from electricitylci.generation import eia_facility_fuel_region
 from electricitylci.egrid_facilities import egrid_facilities
 from electricitylci.aggregation_selector import subregion_col

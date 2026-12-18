@@ -18,7 +18,7 @@ from electricitylci.globals import (
     data_dir,
     electricity_flow_name_generation_and_distribution,
     electricity_flow_name_consumption,
-    elci_version
+    ELCI_VERSION
 )
 from electricitylci.utils import make_valid_version_num
 from electricitylci.model_config import model_specs
@@ -996,7 +996,7 @@ def process_description_creation(process_type="fossil"):
         + " This process was created with ElectricityLCI ("
         + GH_URL
         + ") version "
-        + elci_version
+        + ELCI_VERSION
         + " using the " + model_specs.model_name + " configuration.")
     desc_string = desc_string.strip()
 
@@ -1229,7 +1229,7 @@ def process_table_creation_con_mix(region, exchanges_list):
         + f'mix for the {region} region.\n\n'
         + ar['processDocumentation']['description']
     )
-    ar["version"] = make_valid_version_num(elci_version)
+    ar["version"] = make_valid_version_num(ELCI_VERSION)
 
     return ar
 
@@ -1270,7 +1270,7 @@ def process_table_creation_distribution(region, exchanges_list):
         + f'mix for the {region} region.\n\n'
         + ar['processDocumentation']['description']
     )
-    ar["version"] = make_valid_version_num(elci_version)
+    ar["version"] = make_valid_version_num(ELCI_VERSION)
 
     return ar
 
@@ -1337,7 +1337,7 @@ def process_table_creation_gen(fuelname, exchanges_list, region):
             + " region"
         )
     }
-    ar["version"] = make_valid_version_num(elci_version)
+    ar["version"] = make_valid_version_num(ELCI_VERSION)
 
     return ar
 
@@ -1395,7 +1395,7 @@ def process_table_creation_genmix(region, exchanges_list):
         + f'mix for the {region} region.\n\n'
         + ar['processDocumentation']['description']
     )
-    ar['version'] = make_valid_version_num(elci_version)
+    ar['version'] = make_valid_version_num(ELCI_VERSION)
     return ar
 
 
@@ -1442,10 +1442,10 @@ def process_table_creation_surplus(region, exchanges_list):
     ar["description"]=(ar["description"]
         + " This process was created with ElectricityLCI ("
         + GH_URL
-        + ") version " + elci_version
+        + ") version " + ELCI_VERSION
         + " using the " + model_specs.model_name + " configuration."
     )
-    ar["version"] = make_valid_version_num(elci_version)
+    ar["version"] = make_valid_version_num(ELCI_VERSION)
 
     return ar
 
@@ -1493,10 +1493,10 @@ def process_table_creation_usaverage(fuel, exchanges_list):
     ar["description"] = (ar["description"]
         + " This process was created with ElectricityLCI ("
         + GH_URL
-        + ") version " + elci_version
+        + ") version " + ELCI_VERSION
         + " using the " + model_specs.model_name + " configuration."
     )
-    ar["version"] = make_valid_version_num(elci_version)
+    ar["version"] = make_valid_version_num(ELCI_VERSION)
 
     return ar
 

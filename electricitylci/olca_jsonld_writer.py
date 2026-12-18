@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 import uuid
 from zipfile import ZipFile
 
@@ -32,9 +33,10 @@ from electricitylci.globals import G2G_LCI_METHOD
 from electricitylci.globals import GH_URL
 from electricitylci.globals import US_STATES
 from electricitylci.globals import paths
-from electricitylci.globals import elci_version as VERSION
+from electricitylci.globals import ELCI_VERSION as VERSION
 from electricitylci.utils import check_output_dir
 from electricitylci.utils import read_ba_codes
+from electricitylci.ilcd_naming import apply_ilcd_naming
 
 
 ##############################################################################
@@ -59,6 +61,8 @@ References:
 
 Changelog (since v2.0):
 
+    -   [26.12.17] Merge with new ILCD naming.
+    -   [26.12.16] New olca_unit method and minor fixes.
     -   [26.03.27] Skip existing product systems.
     -   [26.03.19] Fix location name and code finder & set IMP to GLO.
     -   [26.03.19] Add LCI_Method description correction to clean_json.
@@ -69,7 +73,7 @@ Changelog (since v2.0):
     -   [25.06.11] New method for updating product system description text.
 
 Last edited:
-    2026-03-27
+    2026-12-17
 """
 __all__ = [
     "add_to_product_system_description",
@@ -77,6 +81,7 @@ __all__ = [
     "build_residual_processes",
     "check_exchanges",
     "clean_json",
+    "olca_unit",
     "write",
 ]
 
@@ -365,7 +370,7 @@ def check_exchanges(p_list):
                 ))
 
 
-def clean_json(file_path):
+def clean_json(file_path, use_ilcd_names=False):
     """Perform the following clean-up steps on JSON-LD.
 
     1.  Remove zero-valued product flows from processes.
@@ -377,11 +382,15 @@ def clean_json(file_path):
     6.  Fix compartment for two product flows: 'Light fuel oil' and
         'Ammonium nitrate' from the coal model.
     7.  Fix inventory method description for C2G and G2G processes.
+    8.  Update process names to follow ILCD naming convention
 
     Parameters
     ----------
     file_path : str
         A file path to an existing JSON-LD zip archive.
+    use_ilcd_names : bool, optional
+        Whether to rename processes using ILCD naming standard.
+        Defaults to false.
     """
     try:
         data = _read_jsonld(file_path, _root_entity_dict())
@@ -390,11 +399,27 @@ def clean_json(file_path):
     else:
         logging.info("Cleaning JSON-LD")
 
-        # Pull flows from each process's exchange list; remove zero product
-        # flows along the way.
+        # Iterate over processes, updating their names to ILCD format,
+        # pulling flows from each process's exchange list, removing zero
+        # product flows along the way.
         # https://github.com/NETL-RIC/ElectricityLCI/issues/217
         e_list = []
         for p in data["Process"]['objs']:
+            if use_ilcd_names:
+                logging.info(f"Applying ILCD naming to '{p.name}'...")
+                p.name = apply_ilcd_naming(p.name, p.location.name)
+                logging.info(f"... renamed as, '{p.name}'")
+
+                # Update names of product systems.
+                p_names = {
+                    p.id:p.name
+                    for p in data["Process"]['objs']
+                }
+                for ps in data["ProductSystem"]['objs']:
+                    p_ref = ps.ref_process
+                    if p_ref and p_ref.id in p_names.keys():
+                        ps.name = p_names[p_ref.id]
+
             # Issue #328; check if unit processes are C2G or G2G [260319;TWD]
             has_provider = False
 
@@ -494,6 +519,7 @@ def clean_json(file_path):
 
             # Loop through exchanges a second time and re-number their
             # internal IDs to a consecutive order.
+            logging.debug("Correcting internal exchange IDs...")
             p.last_internal_id = 0
             for e in p.exchanges:
                 p.last_internal_id += 1
@@ -517,7 +543,17 @@ def clean_json(file_path):
                 logging.warning("You should not be here")
 
         # Overwrite
+        logging.info("Done cleaning; saving to JSON-LD")
         _save_to_json(file_path, data)
+
+
+def olca_unit(unit_name: str) -> dict[str, str]:
+    """Create an openLCA-schema Unit dictionary."""
+    return {
+        "internalId": "",
+        "@type": "Unit",
+        "name": unit_name,
+    }
 
 
 def write(processes, file_path, to_save=True):
@@ -827,8 +863,7 @@ def _check_source_year(s_year):
             logging.warning(
                 "Source year out of range! Default to current year.")
             r_year = _current_year()
-    finally:
-        return r_year
+    return r_year
 
 
 def _current_time():
@@ -1157,10 +1192,10 @@ def _find_location_code_name(loc):
 
     # Correct for U.S. states
     if loc in US_STATES.keys():
-        logging.info("Found U.S. state abbreviation")
+        logging.debug("Found U.S. state abbreviation")
         loc = "US-%s" % loc
     elif loc in US_STATES.values():
-        logging.info("Found U.S. state name")
+        logging.debug("Found U.S. state name")
         loc = "United States of America, %s" % loc
 
     mask = (ba == loc)
@@ -1175,7 +1210,7 @@ def _find_location_code_name(loc):
 
     # Check to see if the location code is a BA, EIA, or FERC region
     if len(match_cols) == 0:
-        logging.info("Failed first attempt find location for '%s'" % loc)
+        logging.debug("Failed first attempt find location for '%s'" % loc)
 
         # Check upstream coal basins locations [26.03.05; TWD]
         coal_dict = COAL_BASIN_CODES
@@ -1187,25 +1222,25 @@ def _find_location_code_name(loc):
         rev_dict = {x.name: x.code for x in olca_locs}
 
         if loc in coal_dict.keys():
-            logging.info("Found name in coal basin locations")
+            logging.debug("Found name in coal basin locations")
             code = coal_dict[loc]
             name = loc
         elif loc in coal_rev.keys():
-            logging.info("Found code in coal basin locations")
+            logging.debug("Found code in coal basin locations")
             code = loc
             name = coal_rev[loc]
         elif loc in olca_dict.keys():
-            logging.info("Found code in openLCA locations")
+            logging.debug("Found code in openLCA locations")
             code = loc
             name = olca_dict[loc]
         elif loc in rev_dict.keys():
-            logging.info("Found name in openLCA locations")
+            logging.debug("Found name in openLCA locations")
             code = rev_dict[loc]
             name = loc
 
         # HOTFIX: use global for coal import process [26.03.19;TWD]
         if name == 'Import' or code == 'IMP':
-            logging.info("Setting import location to Global (GLO)")
+            logging.debug("Setting import location to Global (GLO)")
             name = "Global"
             code = "GLO"
     else:
@@ -2674,6 +2709,10 @@ def _root_entity_dict():
 def _save_to_json(json_file, e_dict):
     """Write an entity dictionary to JSON-LD format.
 
+    Notably removes untracked flows (i.e., flow objects that are not referenced
+    in an exchange, see :func:`_rm_untracked_flows`) from JSON-LD to reduce its
+    file size.
+
     Parameters
     ----------
     json_file : str
@@ -2683,55 +2722,82 @@ def _save_to_json(json_file, e_dict):
         (e.g., 'Actor' and 'Flow') and the values are dictionaries
         containing lists of olca-schema objects (objs) and their universally
         unique identifiers (ids).
+
+    Notes
+    -----
+    Added new error handling to failed Zip writer.
+    Now writes to temporary file, which replaces original ZIP if successful.
     """
+    parent_dir = os.path.dirname(json_file)
+    if not check_output_dir(parent_dir):
+        raise OSError(
+            f"Cannot write JSON-LD to {parent_dir}; check your permissions!")
+
     logging.info("Looking for %s" % os.path.basename(json_file))
-    try:
+    if os.path.isfile(json_file) and os.path.getsize(json_file) > 0:
         # Grab UUIDs and class objs from existing JSON-LD
         logging.info("Found existing data in JSON-LD")
         c_data = _read_jsonld(json_file, _root_entity_dict())
-    except OSError:
-        logging.info("No existing JSON-LD found")
-        c_data = _root_entity_dict()
-    else:
         logging.info("Successfully read data from previous JSON-LD")
-        logging.info("Removing old archive file")
-        os.remove(json_file)
-    finally:
-        # Update current data (c_data) with new (e_dict).
-        # If JSON-LD exists, then current data are those UUIDs and class
-        # objects from the file; otherwise, the current data is empty.
-        e_dict = _update_data(c_data, e_dict)
-        # Remove untracked flows; primarily to reduce database size.
-        e_dict = _rm_untracked_flows(e_dict)
+    else:
+        logging.info("No exiting JSON-LD found")
+        c_data = _root_entity_dict()
 
-    logging.info("Writing to %s" % os.path.basename(json_file))
-    with zipio.ZipWriter(json_file) as writer:
-        for k in e_dict.keys():
-            logging.info("Writing %d %s" % (len(e_dict[k]['ids']), k))
-            if k == "Flow":
-                # FEDEFL flows are not added as objects, write them separately
-                # using fedelmflowlist.write_jsonld() [20240911; BY]
-                # NOTE: calls `Writer._write_flows` in fedelemflowlist.jsonld,
-                # which sets the last updated timestamp to .now() and will
-                # always show up as a change when comparing two JSON-LD files.
-                flowlist = fedelemflowlist.get_flows()
-                flows = flowlist[flowlist['Flow UUID'].isin(e_dict[k]['ids'])]
-                fedelemflowlist.write_jsonld(flows, path=None, zw=writer)
+    # Update current data (c_data) with new (e_dict).
+    # If JSON-LD exists, then current data are those UUIDs and class
+    # objects from the file; otherwise, the current data is empty.
+    e_dict = _update_data(c_data, e_dict)
+    # Remove untracked flows; primarily to reduce database size.
+    e_dict = _rm_untracked_flows(e_dict)
 
-            for k_obj in e_dict[k]['objs']:
-                # Last chance to fix Ref's and it's not perfect.
-                if isinstance(k_obj, o.Ref):
-                    logging.warning("Found Ref object in JSON-LD writer!")
-                    logging.debug("%s Ref (%s)" % (k, k_obj.id))
-                    k_type = k_obj.ref_type.value
-                    k_dict = k_obj.to_dict()
-                    k_obj = e_dict[k_type]['class'].from_dict(k_dict)
+    json_stem = os.path.splitext(os.path.basename(json_file))[0]
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{json_stem}_",
+        suffix=".zip.tmp",
+        dir=parent_dir
+    )
+    os.close(fd)
 
-                if k == "Flow" and k_obj.id in flows['Flow UUID'].values:
-                    # all FEDEFL flows written above
-                    continue
-                logging.debug("Writing %s entity (%s)" % (k, k_obj.id))
-                writer.write(k_obj)
+    # Write to a temporary file; if successful, replace old JSON-LD w/ temp.
+    logging.info("Writing to %s" % os.path.basename(tmp_path))
+    try:
+        with zipio.ZipWriter(tmp_path) as writer:
+            fedefl_flow_ids: set[str] = set()
+            for k, entity_group in e_dict.items():
+                logging.info("Writing %d %s" % (len(entity_group['ids']), k))
+                if k == "Flow":
+                    # FEDEFL flows are not added as objects,
+                    # write them separately using
+                    # fedelmflowlist.write_jsonld() [20240911; BY]
+                    # NOTE: calls `Writer._write_flows` in
+                    # fedelemflowlist.jsonld, which sets the last updated
+                    # timestamp to .now() and will always show up as a change
+                    # when comparing two JSON-LD files!
+                    flowlist = fedelemflowlist.get_flows()
+                    flows = flowlist[flowlist['Flow UUID'].isin(entity_group['ids'])]
+                    fedefl_flow_ids = set(flows["Flow UUID"].astype(str))
+                    fedelemflowlist.write_jsonld(flows, path=None, zw=writer)
+
+                for k_obj in entity_group['objs']:
+                    # Last chance to fix Ref's and it's not perfect.
+                    if isinstance(k_obj, o.Ref):
+                        logging.warning("Found Ref object in JSON-LD writer!")
+                        logging.debug("%s Ref (%s)" % (k, k_obj.id))
+                        k_type = k_obj.ref_type.value
+                        k_dict = k_obj.to_dict()
+                        k_obj = e_dict[k_type]['class'].from_dict(k_dict)
+
+                    if k == "Flow" and str(k_obj.id) in fedefl_flow_ids:
+                        # all FEDEFL flows written above
+                        continue
+                    logging.debug("Writing %s entity (%s)" % (k, k_obj.id))
+                    writer.write(k_obj)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+    else:
+        os.replace(tmp_path, json_file)
 
 
 def _source(src_data, dict_s):

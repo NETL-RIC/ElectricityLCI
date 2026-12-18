@@ -11,14 +11,13 @@ import logging
 from electricitylci.globals import COAL_TYPE_CODES
 from electricitylci.globals import COAL_BASIN_CODES
 from electricitylci.globals import COAL_MINE_CODES
-from electricitylci import write_process_dicts_to_jsonld
+from electricitylci.globals import ELCI_VERSION
 from electricitylci.process_dictionary_writer import (
         process_doc_creation,
         process_description_creation
 )
 from electricitylci.utils import make_valid_version_num
 from electricitylci.utils import find_upstream_location
-from electricitylci.globals import elci_version
 # Issue #150, need Balancing Authority names for regional construction
 from electricitylci.eia860_facilities import add_balancing_authorities_to_plants
 import electricitylci.model_config as config
@@ -374,7 +373,7 @@ def _process_table_creation_gen(process_name, exchanges_list, fuel_type):
     # (e.g., pull construction type from process name).
     ar["description"] = process_description_creation(
         f"{fuel_type.lower()}_upstream")
-    ar["version"] = make_valid_version_num(elci_version)
+    ar["version"] = make_valid_version_num(ELCI_VERSION)
 
     return ar
 
@@ -733,6 +732,7 @@ def olcaschema_genupstream_processes(merged):
 # MAIN
 ##############################################################################
 if __name__ == "__main__":
+    from electricitylci import write_process_dicts_to_jsonld
     import electricitylci.coal_upstream as coal
     import electricitylci.natural_gas_upstream as ng
     import electricitylci.petroleum_upstream as petro

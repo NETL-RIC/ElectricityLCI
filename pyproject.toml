@@ -1,12 +1,16 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.21.0"]
+build-backend = "hatchling.build"
 
 [project]
 name = "electricitylci"
-version = "3.0.0"
+version = "4.0.0"
+description = "A Python package to create regional life cycle inventory models of U.S. electricity generation, consumption, and distribution using standardized facility and generation data for use with open-source LCA software."
+readme = "README.md"
+requires-python = ">=3.14"
+license = { text = "CC0" }
 authors = [
-  { name = "Matthew Jamieson", email = "Mathew.Jamieson@netl.doe.gov" },
+  { name = "Matthew Jamieson", email = "mathew.jamieson@netl.doe.gov" },
   { name = "Tyler W. Davis" },
   { name = "Francis Hanna" },
   { name = "Wesley W. Ingwersen" },
@@ -19,9 +23,6 @@ authors = [
   { name = "Michael Srocka" },
   { name = "Troy A. Hottle" }
 ]
-description = "A Python package to create regional life cycle inventory models of U.S. electricity generation, consumption, and distribution using standardized facility and generation data for use with open-source LCA software."
-readme = "README.md"
-license = { text = "CC0" }
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
@@ -30,33 +31,31 @@ classifiers = [
     "Natural Language :: English",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Scientific/Engineering",
     "Topic :: Utilities",
 ]
 dependencies = [
     "fedelemflowlist @ git+https://github.com/FLCAC-Admin/fedelemflowlist",
-    "StEWI @ git+https://github.com/USEPA/standardizedinventories",
+    "StEWI @ git+https://github.com/cornerstone-data/standardizedinventories",
     "scipy>=1.10",
-    "pandas<3.0",
+    "pandas>=2.2.0",
+    "pyarrow>=15.0.0",
+    "pydantic>=2.6.0",
     "pytz",
+    "python-calamine",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-cov>=4.1.0",
+    "ruff>=0.2.0",
 ]
 
 [project.urls]
 Homepage = "https://github.com/NETL-RIC/ElectricityLCI"
 
-[tool.setuptools]
+[tool.hatch.build.targets.wheel]
 packages = ["electricitylci"]
-
-[tool.setuptools.package-data]
-electricitylci = [
-    "data/*.*",
-    "data/EFs/*.*",
-    "data/coal/2020/*.*",
-    "data/coal/2023/*.*",
-    "data/petroleum_inventory/*.*",
-    "data/renewables/2016/*.*",
-    "data/renewables/2020/*.*",
-    "modelconfig/*.yml",
-    "output/.gitignore",
-]

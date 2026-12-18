@@ -9,20 +9,16 @@
 import json
 import logging
 import os
-import time
-import zipfile
 
 import numpy as np
 import pandas as pd
-import re
 
 from electricitylci.globals import data_dir
 from electricitylci.globals import paths
-from electricitylci.globals import API_SLEEP
-from electricitylci.bulk_eia_data import download_EBA
+from electricitylci.bulk_eia_data import read_bulk_api
+from electricitylci.bulk_eia_data import read_bulk_zip
 from electricitylci.bulk_eia_data import row_to_df
 from electricitylci.bulk_eia_data import ba_exchange_to_df
-from electricitylci.bulk_eia_data import check_EBA_vintage
 from electricitylci.model_config import model_specs
 import electricitylci.eia923_generation as eia923
 import electricitylci.eia860_facilities as eia860
@@ -30,7 +26,6 @@ from electricitylci.utils import check_api
 from electricitylci.utils import read_ba_codes
 from electricitylci.utils import check_output_dir
 from electricitylci.utils import download
-from electricitylci.utils import read_from_api
 from electricitylci.utils import write_csv_to_output
 from electricitylci.process_dictionary_writer import (
     exchange,
@@ -68,7 +63,7 @@ References:
     52(11), 6666-6675. https://doi.org/10.1021/acs.est.7b05191
 
 Last updated:
-    2026-03-25
+    2026-11-24
 """
 __all__ = [
     "ba_io_trading_model",
@@ -78,40 +73,8 @@ __all__ = [
 
 
 ##############################################################################
-# GLOBALS
-##############################################################################
-REGION_ACRONYMS = [
-    'TVA', 'MIDA', 'CAL', 'CAR', 'CENT', 'ERCO', 'FLA',
-    'MIDW', 'ISNE', 'NYIS', 'NW', 'SE', 'SW',
-]
-'''list : Region acronyms for BA-to-BA trade.'''
-
-
-##############################################################################
 # FUNCTIONS
 ##############################################################################
-def _check_json(d):
-    """Check that EBA.zip JSON data has info.
-
-    If a JSON entry is missing data, send a critical logging statement.
-    The consequence of using this data is that consumption mix processes
-    will not be created in the JSON-LD.
-    See https://github.com/NETL-RIC/ElectricityLCI/discussions/254.
-
-    Parameters
-    ----------
-    d : dict
-        JSON line read from EBA.zip
-    """
-    name = d.get('name', 'n/a')
-    series = d.get('series_id', 'n/a')
-    start = d.get('start', None)
-    end = d.get('end', None)
-    data = d.get('data', [])
-    if start is None or end is None or len(data) == 0:
-        logging.critical("No JSON data for %s, '%s'" % (series, name))
-
-
 def _fix_final_trade(final_trade, z_traders, z_trade_w_demand, keep=False):
     """Set fraction amounts between balancing authorities that show no imports
     but show a demand to one and remove other zero importers with no demand
@@ -1048,7 +1011,7 @@ def _read_ba():
     return df_BA_NA, US_BA_acronyms, ferc_list
 
 
-def _read_bulk(ba_cols):
+def _read_bulk():
     """Handle both ZIP and API data sources for bulk U.S. Electric System
     Operating Data managed by model_config.
 
@@ -1070,11 +1033,12 @@ def _read_bulk(ba_cols):
         return _read_bulk_zip()
     else:
         logging.info("Reading EIA API bulk data")
-        return _read_bulk_api(ba_cols)
+        return _read_bulk_api()
 
 
-def _read_bulk_api(ba_cols):
-    """Read demand, net generation, and interchange data from EIA's API.
+def _read_bulk_api():
+    """Read demand, net generation, and interchange data from EIA's API, saving
+    the data to local data store in JSON format.
 
     Parameters
     ----------
@@ -1093,41 +1057,26 @@ def _read_bulk_api(ba_cols):
 
     Notes
     -----
+    TODO Retest after moving methods to bulk_eia_data.py.
+
     For API registration, go to: https://www.eia.gov/opendata/.
 
     See https://github.com/NETL-RIC/ElectricityLCI/discussions/254 for details.
 
-    If you don't want to pass ba_cols, you can find all the respondents
-    on the API by calling (adding ?api_key=YOUR-KEY at the end):
-    https://api.eia.gov/v2/electricity/rto/daily-region-data/facet/respondent
-    The response dictionary should have a key, 'facets' with 'id' and 'name'
-    fields for each BA/region.
+    The region codes used by this method are based on the following API call
+        (add ?api_key=YOUR-KEY at the end):
+        https://api.eia.gov/v2/electricity/rto/daily-region-data/facet/respondent
+        See :func:`fetch_eia_region_cols` in bulk_eia_data.py.
     """
-    # Define the URLs for the two sub-domains and for hourly and daily data.
-    _baseurl = "https://api.eia.gov/v2/"
-    _sub_domain_h = "electricity/rto/region-data/data/"
-    _sub_domain_d = "electricity/rto/daily-region-data/data/"
-    _sub_domain2_h = "electricity/rto/interchange-data/data/"
-    _sub_domain2_d = "electricity/rto/daily-interchange-data/data/"
-    _freq = "daily" # or 'local-hourly' or 'daily'
-    # NOTE: if using 'local-hourly' these times must be in timezone format!
-    # NOTE: the API time filter is based on day (not hour)!
-    _yr = model_specs.NETL_IO_trading_year
-    _start = "%d-01-01" % _yr
-    _end = "%d-12-31" % _yr
-
-    # Correct URL based on frequency (daily vs hourly)
-    _sub_domain = _sub_domain_h
-    _sub_domain2 = _sub_domain2_h
-    if _freq == 'daily':
-        _sub_domain = _sub_domain_d
-        _sub_domain2 = _sub_domain2_d
+    yr = model_specs.NETL_IO_trading_year
+    api_key = model_specs.eia_api_key
+    new_api = "https://www.eia.gov/opendata/"
 
     # LOCAL DATA STORE MANAGEMENT
     data_store = os.path.join(paths.local_path, "bulk_data")
-    d_rows_file = os.path.join(data_store, "eia_bulk_demand_%s.json" % _yr)
-    ng_rows_file = os.path.join(data_store, "eia_bulk_netgen_%s.json" % _yr)
-    id_rows_file = os.path.join(data_store, "eia_bulk_id_%s.json" % _yr)
+    d_rows_file = os.path.join(data_store, "eia_bulk_demand_%s.json" % yr)
+    ng_rows_file = os.path.join(data_store, "eia_bulk_netgen_%s.json" % yr)
+    id_rows_file = os.path.join(data_store, "eia_bulk_id_%s.json" % yr)
     d_rows_exists = os.path.isfile(d_rows_file)
     ng_rows_exists = os.path.isfile(ng_rows_file)
     id_rows_exists = os.path.isfile(id_rows_file)
@@ -1137,24 +1086,15 @@ def _read_bulk_api(ba_cols):
     NET_GEN_ROWS = []
     BA_TO_BA_ROWS = []
 
-    # Initialize API strings
-    new_api = "https://www.eia.gov/opendata/"
-    api_key = model_specs.eia_api_key
-
-    # TODO: consider having a configuration setting to force API; otherwise,
-    # it is up to the end user to delete the JSON files from bulk_data to
-    # prompt the API a second time (assuming success on the first run).
-
     # Get bulk demand
     if d_rows_exists:
         logging.info("Reading local %s" % os.path.basename(d_rows_file))
-        DEMAND_ROWS= _read_bulk_json(d_rows_file)
+        DEMAND_ROWS = _read_bulk_json(d_rows_file)
     else:
         logging.info("Querying EIA API for bulk demand data")
         api_key = check_api(api_key, 'EIA', new_api)
-        DEMAND_ROWS, _ok = _read_dng_api(
-            _baseurl, _sub_domain, api_key, _freq, _start, _end, ba_cols, 'D')
-        if _ok:
+        DEMAND_ROWS = read_bulk_api(api_key, yr, 'demand')
+        if len(DEMAND_ROWS) > 0:
             _write_bulk_api(DEMAND_ROWS, d_rows_file)
 
     # Get bulk net generation
@@ -1164,9 +1104,8 @@ def _read_bulk_api(ba_cols):
     else:
         logging.info("Querying EIA API for bulk net generation data")
         api_key = check_api(api_key, 'EIA', new_api)
-        NET_GEN_ROWS, _ok = _read_dng_api(
-            _baseurl, _sub_domain, api_key, _freq, _start, _end, ba_cols, 'NG')
-        if _ok:
+        NET_GEN_ROWS = read_bulk_api(api_key, yr, 'net_gen')
+        if len(NET_GEN_ROWS) > 0:
             _write_bulk_api(NET_GEN_ROWS, ng_rows_file)
 
     # Get bulk interchange
@@ -1176,9 +1115,8 @@ def _read_bulk_api(ba_cols):
     else:
         logging.info("Querying EIA API for bulk interchange data")
         api_key = check_api(api_key, 'EIA', new_api)
-        BA_TO_BA_ROWS = _read_id_api(
-            _baseurl, _sub_domain2, api_key, _freq, _start, _end)
-        if True:
+        BA_TO_BA_ROWS = read_bulk_api(api_key, yr, 'interchange')
+        if len(BA_TO_BA_ROWS) > 0:
             _write_bulk_api(BA_TO_BA_ROWS, id_rows_file)
 
     return (NET_GEN_ROWS, BA_TO_BA_ROWS, DEMAND_ROWS)
@@ -1228,68 +1166,10 @@ def _read_bulk_zip():
         - list : rows associated with demand.
     """
     # Initialize return lists
-    NET_GEN_ROWS = []
-    BA_TO_BA_ROWS = []
-    DEMAND_ROWS = []
-
-    # Changing to regex matches to allow compatibility with past and present
-    # bulk data. [2024-08-16; MJ]
-    ngh_matches = "^EBA[\\S\\w\\d]+[^NG]\\.NG\\.H$"
-    idh_matches = "^EBA.+\\.ID\\.H$"
-    dh_matches = "^EBA.+\\.D\\.H$"
-
-    # HOTFIX: Check file vintage [2024-03-12; TWD]
-    path = os.path.join(paths.local_path, 'bulk_data', 'EBA.zip')
-    if model_specs.bypass_bulk_vintage:
-        logging.info("Skipping EBA vintage check")
-    else:
-        check_EBA_vintage()
-
-    try:
-        z = zipfile.ZipFile(path, 'r')
-    except FileNotFoundError:
-        logging.info("Downloading new bulk data")
-        download_EBA()
-        z = zipfile.ZipFile(path, 'r')
-    else:
-        logging.info("Using existing bulk data download")
-
-    logging.info("Loading bulk data to json")
-    with z.open('EBA.txt') as f:
-        for line in f:
-            # To improve compatibility with old/new EBA.zip
-            f_json = json.loads(line)
-
-            # All the entries should have a 'series_id' and an 'f' key.
-            # 'H' for UTC hourly; 'HL' for local hourly; hard-coded to UTC.
-            # See https://github.com/NETL-RIC/ElectricityLCI/discussions/254.
-            if 'series_id' in f_json.keys() and f_json.get('f', '') == 'H':
-                series_id = f_json['series_id']
-
-                # LEGACY NOTES --- The 2016 Baseline
-                # All but one BA is reporting net generation in UTC
-                # and local time. For that one BA (GRMA) only UTC time is
-                # reported - so only pulling that for now.
-
-                if re.search(ngh_matches, series_id) is not None:
-                    # HOTFIX: add single instance of JSON line checker
-                    # will throw about 82 warnings that data are not available.
-                    # (e.g., August 19, 2024 EBA.zip)
-                    _check_json(f_json)
-                    NET_GEN_ROWS.append(f_json)
-
-                # Similarly there are 5 interchanges that report interchange
-                # in UTC but not in local time.
-                elif re.search(idh_matches, series_id) is not None:
-                    # Split on intersection, rstrip "EBA."
-                    s_txt = f_json['series_id'].split('-')[0][4:]
-                    if s_txt not in REGION_ACRONYMS:
-                        BA_TO_BA_ROWS.append(f_json)
-
-                # Keeping these here just in case
-                elif re.search(dh_matches, series_id) is not None:
-                    DEMAND_ROWS.append(f_json)
-
+    zip_path = os.path.join(paths.local_path, 'bulk_data', 'EBA.zip')
+    NET_GEN_ROWS, BA_TO_BA_ROWS, DEMAND_ROWS = read_bulk_zip(
+        zip_path, model_specs.bypass_bulk_vintage
+    )
     logging.debug(f"Net gen rows: {len(NET_GEN_ROWS)}")
     logging.debug(f"BA to BA rows:{len(BA_TO_BA_ROWS)}")
     logging.debug(f"Demand rows:{len(DEMAND_ROWS)}")
@@ -1388,81 +1268,6 @@ def _read_ca_imports(year):
     return (df, rf)
 
 
-def _read_dng_api(baseurl, sub_domain, api_key, freq, start, end, ba_cols, m):
-    """Return list of net gen or demand for given frequency and time period."""
-    r_list = []
-    if m not in ['D', 'NG']:
-        raise ValueError("Metric must be either 'D' or 'NG', not '%s'!" % m)
-    if freq not in ['daily', 'hourly', 'local-hourly']:
-        raise ValueError(
-            "Frequency must be 'daily' 'hourly' or 'local-hourly', "
-            "not '%s'!" % freq)
-
-    # For logging
-    _metric = 'demand'
-    if m == 'NG':
-        _metric = 'net gen'
-
-    # For demand and net gen, we only need U.S. BA areas:
-    # Due to API response limits, request each BA individually.
-    _is_okay = True
-    for ba in ba_cols:
-        _url = (
-            f"{baseurl}{sub_domain}?api_key={api_key}&out=json"
-            f"&frequency={freq}"
-            f"&start={start}"
-            f"&end={end}"
-            f"&facets[respondent][]={ba}"
-            f"&facets[type][]={m}"
-            "&data[]=value"
-        )
-
-        # Variable idx for series ID, and add a timezone for daily downloads.
-        _idx = 'H'
-        if freq == 'daily':
-            _idx = 'D'
-            _url += "&facets[timezone][]=Central"
-        elif freq == 'local-hourly':
-            _idx = 'HL'
-
-        # Make request and sleep, so as to not be a hater.
-        d_json, url_tries, _ = read_from_api(_url)
-        time.sleep(API_SLEEP)
-
-        # Check for max retries
-        if url_tries == 5:
-            _is_okay = False
-
-        # Check response
-        d_resp = d_json.get('response', {})
-        if 'warnings' in d_resp.keys():
-            _is_okay = False  # something didn't work right
-            logging.warning(d_resp['warnings'])
-        try:
-            d_tot = d_resp.get("total", 0)
-            d_tot = int(d_tot)
-        except:
-            d_tot = 0
-        logging.info("Retrieved %d %s %s entries in %d request(s)" % (
-            d_tot, ba, _metric, url_tries))
-
-        # Proceed if there is data:
-        if d_tot > 0:
-            # Recreate the data format of EBA.zip
-            d_dict = {}
-            d_dict['series_id'] = "EBA.%s-ALL.%s.%s" % (ba, m, _idx)
-            # HOTFIX: Can't get rid of duplicate entries in the daily API,
-            # even with timezone setting! Use dictionary for uniqueness.
-            d_dict['data'] = {}
-            for d in d_resp.get('data', []):
-                d_dict['data'][d['period']] = d['value']
-            # Convert dictionary back to list of lists
-            d_dict['data'] = [[x,y] for x,y in d_dict['data'].items()]
-            r_list.append(d_dict)
-
-    return r_list, _is_okay
-
-
 def _read_eia_gen(year):
     """Create data frame of EIA generation data for balancing authorities.
 
@@ -1499,104 +1304,6 @@ def _read_eia_gen(year):
     )["Electricity"].sum()
 
     return (eia_gen_ba, eia860_ba_list)
-
-
-def _read_id_api(baseurl, sub_domain, api_key, freq, start, end):
-    """Return list of interchanges at the given frequency and time period."""
-    r_list = []
-    d_dict = {}
-
-    if freq not in ['daily', 'hourly', 'local-hourly']:
-        raise ValueError(
-            "Frequency must be 'daily' 'hourly' or 'local-hourly', "
-            "not '%s'!" % freq)
-    if api_key is None or api_key == '':
-        raise ValueError(
-            "Missing EIA API key! Register online "
-            "https://www.eia.gov/opendata/"
-        )
-
-    # Provide starting values to get into the while loop.
-    recs_captured = 0
-    total_recs = 2
-    offset = 0
-    while recs_captured < (total_recs - 1):
-        _url = (
-            f"{baseurl}{sub_domain}?api_key={api_key}&out=json"
-            f"&frequency={freq}"
-            f"&start={start}"
-            f"&end={end}"
-            "&sort[0][column]=period"
-            "&sort[0][direction]=asc"
-            "&data[]=value"
-            f"&offset={offset}"
-            "&length=4999"
-        )
-
-        # Variable idx for series ID, and add a timezone for daily downloads.
-        _idx = 'H'
-        if freq == 'daily':
-            _idx = 'D'
-            _url += "&facets[timezone][]=Central"
-        elif freq == 'local-hourly':
-            _idx = 'HL'
-
-        # Make request and sleep, so as to not be a hater.
-        d_json, _, _ = read_from_api(_url)
-        time.sleep(API_SLEEP)
-
-        # Check response
-        d_resp = d_json.get('response', {})
-        try:
-            # The total number of records available, not necessarily how
-            # many you get this call.
-            total_recs = d_resp.get("total", 0)
-            total_recs = int(total_recs)
-        except:
-            total_recs = 0
-
-        # See how many records are in this response and update your counters
-        # NOTE: this is different from 'total', which is all records.
-        d_rec = len(d_resp.get('data', []))
-        recs_captured += d_rec
-        offset = recs_captured + 1
-        logging.info("Retrieved %d entries out of %d ID records" % (
-            recs_captured, total_recs))
-
-        # Proceed if you have data.
-        if d_rec > 0:
-            for d in d_resp.get('data', []):
-                # Recreate the data format of EBA.zip
-                f_ba = d['fromba']
-                t_ba = d['toba']
-
-                # Employ the same filter used in read_bulk_zip
-                if f_ba not in REGION_ACRONYMS:
-                    series_id = "EBA.%s-%s.ID.%s" % (f_ba, t_ba, _idx)
-
-                    # Use d_dict to store each unique BA-BA pairing and
-                    # build-out the data list. It's done this way because
-                    # we know the trade regions of interest, REGION_ACRONYMS,
-                    # but we don't know who they're trading with.
-                    # HOTFIX: for some reason, I cannot stop duplicate
-                    # entries, so use dictionary for uniqueness!
-                    if series_id in d_dict.keys():
-                        d_dict[series_id]['data'][d['period']] = d['value']
-                    else:
-                        d_dict[series_id] = {
-                            'series_id': series_id,
-                            'data': {}
-                        }
-                        d_dict[series_id]['data'][d['period']] = d['value']
-
-    # Take the data lists and series ids and make them a list of dicts.
-    for k in d_dict.keys():
-        d = d_dict[k]
-        # Convert dictionary to list (will likely lose sorting)
-        d['data'] = [[x, y] for x, y in d['data'].items()]
-        r_list.append(d)
-
-    return r_list
 
 
 def _write_bulk_api(row_data, output_file):
@@ -1691,7 +1398,7 @@ def ba_io_trading_model(year=None, subregion=None, regions_to_keep=None):
 
     # Read necessary data from EIA's bulk data download.
     # WARNING: this is a lot of data in memory!
-    NET_GEN_ROWS, BA_TO_BA_ROWS, DEMAND_ROWS = _read_bulk(ba_cols)
+    NET_GEN_ROWS, BA_TO_BA_ROWS, DEMAND_ROWS = _read_bulk()
 
     # Net Generation Data Import
     df_net_gen = _make_net_gen(year, ba_cols, NET_GEN_ROWS)
@@ -2096,7 +1803,6 @@ def qio_model(net_gen_df, trade_pivot, ba_map, ba_list, roi=None, thresh=1e-5):
 # MAIN
 #
 if __name__ == "__main__":
-    from electricitylci.eia_io_trading import _check_json
     from electricitylci.eia_io_trading import _fix_final_trade
     from electricitylci.eia_io_trading import _get_ca_imports
     from electricitylci.eia_io_trading import _get_zero_traders

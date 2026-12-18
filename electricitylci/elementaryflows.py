@@ -6,6 +6,7 @@
 ##############################################################################
 # REQUIRED MODULES
 ##############################################################################
+import ast
 import logging
 
 import pandas as pd
@@ -21,16 +22,18 @@ and replaces them with names in the Federal LCA Commons elementary flows list.
 Types of flows and compartment information are also determined and indexed.
 
 Last updated:
-    2026-01-30
+    2026-12-14
 """
 __all__ = [
     "add_flow_direction",
+    "assign_prime_context",
     "compartment_to_flowtype",
     "correct_netl_flow_names",
     "map_compartment_to_flow_type",
     "map_emissions_to_fedelemflows",
     "map_renewable_heat_flows_to_fedelemflows",
     "mapping_to_fedelemflows",
+    "parse_category_path",
 ]
 
 
@@ -74,6 +77,7 @@ compartment_to_flowtype = pd.DataFrame(
 ##############################################################################
 # FUNCTIONS
 ##############################################################################
+# UNUSED
 def add_flow_direction(df_with_flowtypes):
     """Add 'FlowDirection' column indicating input/output flow direction."""
     df_with_flowtypes["FlowDirection"] = "output"
@@ -86,6 +90,27 @@ def add_flow_direction(df_with_flowtypes):
     return df_with_flowtypes
 
 
+# In fedefl.py
+def assign_prime_context(df: pd.DataFrame) -> pd.DataFrame:
+    """Assign ElementaryFlowPrimeContext ('emission', 'resource', 'technosphere')."""
+    out = df.copy()
+    compartment = out["Compartment"].astype("string").fillna("")
+    flow_type = out["FlowType"].astype("string").fillna("")
+
+    prime = pd.Series("", index=out.index, dtype="string")
+    prime = prime.mask(compartment.str.contains("emission/", regex=False), "emission")
+    prime = prime.mask(compartment.str.contains("resource/", regex=False), "resource")
+    is_tech = (
+        flow_type.str.contains("PRODUCT_FLOW", regex=False)
+        | flow_type.str.contains("WASTE_FLOW", regex=False)
+    )
+    prime = prime.mask(is_tech, "technosphere")
+
+    out["ElementaryFlowPrimeContext"] = prime.astype("string[pyarrow]")
+    return out
+
+
+# Added to FedeflMapper
 def correct_netl_flow_names(df, amount_col="FlowAmount"):
     """A helper method that replaces NETL air, water, and ground emissions
     with Federal Elementary Flow List equivalents based on a subset of
@@ -221,6 +246,7 @@ def correct_netl_flow_names(df, amount_col="FlowAmount"):
     return mapped_df
 
 
+# UNUSED
 def map_compartment_to_flow_type(df_with_compartments):
     """Add new columns to a data frame that maps flows based on compartment."""
     df_with_flowtypes = pd.merge(
@@ -233,6 +259,7 @@ def map_compartment_to_flow_type(df_with_compartments):
     return df_with_flowtypes
 
 
+# In fedefl.py
 def map_emissions_to_fedelemflows(df, amount_col='FlowAmount'):
     """Map emissions from a given data frame to the correct flows in the
     federal flow list based on matching sources (e.g., national emissions
@@ -337,6 +364,7 @@ def map_emissions_to_fedelemflows(df, amount_col='FlowAmount'):
     return mapped_df
 
 
+# UNUSED
 def map_renewable_heat_flows_to_fedelemflows(df_with_flows_compart_direction):
     """Map inputs of 'Heat' to the various energy types for renewables."""
     # ! Still need to consider amount conversion
@@ -408,3 +436,31 @@ def map_renewable_heat_flows_to_fedelemflows(df_with_flows_compart_direction):
     # TODO: Need to handle steam separately
 
     return df_with_flows_compart_direction
+
+
+# Moved to fedefl.py
+def parse_category_path(val: object) -> str:
+    """Convert a serialized list or list categoryPath into a slash-joined string.
+
+    Notes
+    -----
+    Used for coal mining LCI.
+    """
+    if val is None or (isinstance(val, float) and pd.isna(val)) or val is pd.NA:
+        return ""
+    if isinstance(val, list):
+        parts = [str(p).strip() for p in val if p is not None]
+    else:
+        text = str(val).strip()
+        if not text:
+            return ""
+        try:
+            parsed = ast.literal_eval(text)
+            if isinstance(parsed, (list, tuple)):
+                parts = [str(p).strip() for p in parsed if p is not None]
+            else:
+                parts = [text]
+        except (ValueError, SyntaxError):
+            parts = [p.strip() for p in text.split(",")]
+    joined = "/".join(p for p in parts if p)
+    return joined.replace("Elementary Flows/", "", 1) if joined.startswith("Elementary Flows/") else joined
